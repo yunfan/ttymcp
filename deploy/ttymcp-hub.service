@@ -10,10 +10,11 @@ Type=simple
 # sudo useradd --system --no-create-home --shell /usr/sbin/nologin ttymcp
 # User=ttymcp
 
-EnvironmentFile=/etc/ttymcp/hub.env
+EnvironmentFile=-/etc/ttymcp/hub.env
 StateDirectory=ttymcp
 WorkingDirectory=/var/lib/ttymcp
-ExecStart=/usr/local/bin/ttymcp-hub
+# 也可直接在 ExecStart 后跟 --env-file /path/to/hub.env 指定配置文件（或自动读取 WorkingDirectory 下的 ./hub.env）
+ExecStart=/usr/local/bin/ttymcp-hub --env-file /etc/ttymcp/hub.env
 
 Restart=on-failure
 RestartSec=3

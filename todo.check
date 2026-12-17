@@ -18,3 +18,4 @@
 - [x] 4.1 定向联调测试（Token 签发 -> Client 暴露 PTY + 挂载资源 -> MCP initialize/resources/tools 完整调用 -> Admin 活动与强制失效 -> 本地 `.cast` 回放验证）
 - [x] 4.2 编写简洁清晰的 README.md（架构说明、快速上手、Caddy/Nginx 反代配置模板、MCP 接入配置示例）并整理仓库文件状态
 - [x] 5.1 补充 deploy/ 目录（ttymcp-hub.service、hub.env.example、Caddyfile.example）、完善 Hub SIGTERM 平滑退出排空连接并更新 README 用法
+- [x] 5.2 为 ttymcp-hub 增加 `-c` / `--env-file` 参数及工作目录 `./hub.env` 自动加载能力

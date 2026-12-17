@@ -76,7 +76,7 @@ cargo build --release -p ttymcp       # 仅编译本地端 -> target/release/tty
 
 仓库 [deploy/](file:///home/jyf/repo/ttymcp/deploy) 目录已提供现成的配置文件模板：
 - `deploy/ttymcp-hub.service`：systemd 服务单元（含 `StateDirectory` 自动建库目录、沙箱隔离与平滑退出）
-- `deploy/hub.env.example`：环境变量配置模板
+- `deploy/hub.env.example`：环境变量配置模板（Hub 支持通过 `--env-file <路径>` 显式加载、通过 systemd `EnvironmentFile=` 注入，或自动读取工作目录下的 `./hub.env`）
 - `deploy/Caddyfile.example`：Caddy 反向代理配置模板（含独立域名与二级子路径两种方案）
 
 1. **安装二进制与 systemd 配置**：
