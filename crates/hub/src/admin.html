@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ttymcp Hub 管理后台</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --border: #334155;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 20px; }
+  header {
+    display: flex; justify-content: space-between; align-items: center;
+    padding-bottom: 14px; border-bottom: 1px solid var(--border); margin-bottom: 20px;
+    flex-wrap: wrap; gap: 10px;
+  }
+  h1 { font-size: 18px; margin: 0; display: flex; align-items: center; gap: 8px; }
+  h2 { font-size: 15px; margin: 0 0 12px 0; color: var(--accent); }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 8px; padding: 16px; margin-bottom: 20px;
+  }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  input, select, button {
+    background: #0b1120; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 7px 11px; font-size: 13px;
+  }
+  button {
+    cursor: pointer; background: #1d4ed8; border-color: #2563eb; font-weight: 500;
+  }
+  button:hover { opacity: 0.92; }
+  button.sec { background: #334155; border-color: #475569; }
+  button.danger { background: #991b1b; border-color: #dc2626; padding: 4px 9px; font-size: 12px; }
+  button.copy { background: #0f766e; border-color: #14b8a6; padding: 3px 8px; font-size: 12px; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: #0b1120; padding: 2px 6px; border-radius: 4px; font-size: 12px;
+  }
+  .badge {
+    display: inline-block; padding: 2px 7px; border-radius: 99px; font-size: 11px; font-weight: 600;
+  }
+  .b-ok { background: rgba(34,197,94,.16); color: #4ade80; }
+  .b-warn { background: rgba(245,158,11,.16); color: #fbbf24; }
+  .b-err { background: rgba(239,68,68,.16); color: #f87171; }
+  .b-muted { background: rgba(148,163,184,.16); color: #cbd5e1; }
+  .muted { color: var(--muted); font-size: 12px; }
+  #login-box { max-width: 400px; margin: 90px auto; }
+  .hidden { display: none !important; }
+  .new-tok-banner {
+    margin-top: 12px; padding: 12px; border-radius: 6px;
+    background: rgba(34,197,94,.1); border: 1px solid rgba(34,197,94,.35);
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="login-box" class="card hidden">
+    <h2>ttymcp Hub 管理登录</h2>
+    <form id="login-form" class="row">
+      <input type="password" id="admin-token-input" placeholder="输入 Admin Token" style="flex:1" required>
+      <button type="submit">登录</button>
+    </form>
+    <div id="login-err" class="muted" style="color:#f87171;margin-top:8px"></div>
+  </div>
+
+  <div id="app-box" class="hidden">
+    <header>
+      <h1>ttymcp Hub <span class="muted" id="hub-meta"></span></h1>
+      <div class="row">
+        <label class="muted"><input type="checkbox" id="auto-refresh" checked> 5s 自动刷新</label>
+        <button class="sec" id="btn-refresh">立即刷新</button>
+        <button class="sec" id="btn-logout">退出</button>
+      </div>
+    </header>
+
+    <div class="card">
+      <h2>活动链接（Active Links: <span id="active-count">0</span>）</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>短链接 / MCP Endpoint</th>
+              <th>Token</th>
+              <th>目标终端 / 目录 / 说明</th>
+              <th>来源 IP</th>
+              <th>有效期 / 空闲倒计时</th>
+              <th>MCP 调用</th>
+              <th>状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="active-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>客户端接入 Token 管理</h2>
+      <form id="create-tok-form" class="row" style="margin-bottom:12px">
+        <input type="text" id="tok-name" placeholder="备注名称（如 jyf-dev）" required>
+        <select id="tok-ttl">
+          <option value="">Token 永不过期</option>
+          <option value="1d">Token 有效期 1 天</option>
+          <option value="7d">Token 有效期 7 天</option>
+          <option value="30d">Token 有效期 30 天</option>
+          <option value="90d">Token 有效期 90 天</option>
+        </select>
+        <select id="tok-max-sttl">
+          <option value="">单链接最大时长（跟随全局）</option>
+          <option value="30m">单链接最大 30 分钟</option>
+          <option value="1h">单链接最大 1 小时</option>
+          <option value="4h">单链接最大 4 小时</option>
+          <option value="24h">单链接最大 24 小时</option>
+        </select>
+        <button type="submit">+ 签发接入 Token</button>
+      </form>
+      <div id="new-tok-box" class="new-tok-banner hidden"></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>名称</th>
+              <th>前缀</th>
+              <th>创建时间</th>
+              <th>过期时间</th>
+              <th>最近使用</th>
+              <th>单链上限</th>
+              <th>活动会话</th>
+              <th>状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="tokens-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <h2 style="margin:0">过往历史链接（History: <span id="hist-total">0</span>）</h2>
+        <div class="row">
+          <button class="sec" id="btn-prev">上一页</button>
+          <span class="muted" id="page-label">1</span>
+          <button class="sec" id="btn-next">下一页</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Short ID</th>
+              <th>Token</th>
+              <th>目标终端 / 目录 / 说明</th>
+              <th>来源 IP</th>
+              <th>创建 -> 结束（存续）</th>
+              <th>失效原因</th>
+              <th>MCP 调用</th>
+            </tr>
+          </thead>
+          <tbody id="hist-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const PAGE_SIZE = 30;
+let histOffset = 0;
+let lastWsUrl = '';
+
+function esc(s) {
+  if (s === null || s === undefined) return '';
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function fmtTime(ts) {
+  if (!ts) return '-';
+  return new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false });
+}
+
+function fmtDur(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  if (sec < 60) return sec + 's';
+  if (sec < 3600) return Math.floor(sec / 60) + 'm ' + (sec % 60) + 's';
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  return h + 'h ' + m + 'm';
+}
+
+async function copyText(txt, btn) {
+  try {
+    await navigator.clipboard.writeText(txt);
+    const old = btn.textContent;
+    btn.textContent = '已复制';
+    setTimeout(() => { btn.textContent = old; }, 1200);
+  } catch (_) {
+    prompt('复制内容:', txt);
+  }
+}
+
+async function loadOverview() {
+  const res = await fetch(`/api/admin/overview?limit=${PAGE_SIZE}&offset=${histOffset}`);
+  if (res.status === 401) {
+    document.getElementById('app-box').classList.add('hidden');
+    document.getElementById('login-box').classList.remove('hidden');
+    return;
+  }
+  const d = await res.json();
+  document.getElementById('login-box').classList.add('hidden');
+  document.getElementById('app-box').classList.remove('hidden');
+
+  lastWsUrl = d.ws_url;
+  document.getElementById('hub-meta').textContent = `(${d.public_base} | WS: ${d.ws_url})`;
+  document.getElementById('active-count').textContent = d.active_sessions.length;
+  document.getElementById('hist-total').textContent = d.history_total;
+  document.getElementById('page-label').textContent =
+    `${Math.floor(histOffset / PAGE_SIZE) + 1} / ${Math.max(1, Math.ceil(d.history_total / PAGE_SIZE))}`;
+  document.getElementById('btn-prev').disabled = histOffset === 0;
+  document.getElementById('btn-next').disabled = (histOffset + PAGE_SIZE) >= d.history_total;
+
+  renderActive(d.active_sessions, d.public_base, d.now);
+  renderTokens(d.tokens, d.now);
+  renderHistory(d.history_sessions);
+}
+
+function renderActive(list, base, now) {
+  const tb = document.getElementById('active-tbody');
+  if (!list.length) {
+    tb.innerHTML = '<tr><td colspan="8" class="muted">暂无活动链接</td></tr>';
+    return;
+  }
+  tb.innerHTML = list.map(s => {
+    const mcpUrl = `${base}/mcp/${s.short_id}`;
+    const ttlRem = s.expires_at - now;
+    const idleRem = s.idle_timeout_sec > 0 ? (s.last_active_at + s.idle_timeout_sec - now) : null;
+    const stBadge = s.status === 'active'
+      ? '<span class="badge b-ok">在线</span>'
+      : '<span class="badge b-warn">重连宽限中</span>';
+    const noteHtml = s.note ? `<div class="muted">备注: ${esc(s.note)}</div>` : '';
+    const resHtml = (s.resources && s.resources.length)
+      ? `<div class="muted">资源: ${s.resources.map(r => esc(r.name)).join(', ')}</div>` : '';
+    return `<tr>
+      <td>
+        <code>${esc(s.short_id)}</code>
+        <button class="copy" data-copy="${esc(mcpUrl)}">复制 MCP URL</button>
+        <div class="muted">${esc(mcpUrl)}</div>
+      </td>
+      <td>${esc(s.token_name)} <span class="muted">(#${s.token_id})</span></td>
+      <td>
+        <div><strong>${esc(s.username)}@${esc(s.hostname)}</strong> <span class="muted">(${esc(s.os)}, ${esc(s.shell)})</span></div>
+        <div><code>${esc(s.cwd)}</code></div>
+        ${noteHtml}${resHtml}
+      </td>
+      <td><code>${esc(s.client_ip)}</code><div class="muted">${fmtTime(s.created_at)}</div></td>
+      <td>
+        <div>TTL 剩余: <strong>${fmtDur(ttlRem)}</strong></div>
+        <div class="muted">空闲超时: ${idleRem !== null ? fmtDur(idleRem) : '不限'}</div>
+      </td>
+      <td>${s.mcp_calls}${s.last_tool ? `<div class="muted">${esc(s.last_tool)}</div>` : ''}</td>
+      <td>${stBadge}</td>
+      <td><button class="danger" data-revoke-sess="${esc(s.short_id)}">强制失效</button></td>
+    </tr>`;
+  }).join('');
+}
+
+function renderTokens(list, now) {
+  const tb = document.getElementById('tokens-tbody');
+  if (!list.length) {
+    tb.innerHTML = '<tr><td colspan="10" class="muted">暂无接入 Token，请先签发一个</td></tr>';
+    return;
+  }
+  tb.innerHTML = list.map(t => {
+    let badge = '<span class="badge b-ok">有效</span>';
+    let canRevoke = true;
+    if (t.revoked_at) {
+      badge = '<span class="badge b-err">已吊销</span>';
+      canRevoke = false;
+    } else if (t.expires_at && now >= t.expires_at) {
+      badge = '<span class="badge b-muted">已过期</span>';
+      canRevoke = false;
+    }
+    return `<tr>
+      <td>#${t.id}</td>
+      <td><strong>${esc(t.name)}</strong></td>
+      <td><code>${esc(t.token_prefix)}</code></td>
+      <td class="muted">${fmtTime(t.created_at)}</td>
+      <td class="muted">${t.expires_at ? fmtTime(t.expires_at) : '永不'}</td>
+      <td class="muted">${t.last_used_at ? fmtTime(t.last_used_at) : '未使用'}</td>
+      <td class="muted">${t.max_ttl_sec ? fmtDur(t.max_ttl_sec) : '默认'}</td>
+      <td>${t.active_sessions}</td>
+      <td>${badge}</td>
+      <td>${canRevoke ? `<button class="danger" data-revoke-tok="${t.id}">吊销</button>` : '-'}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderHistory(list) {
+  const tb = document.getElementById('hist-tbody');
+  if (!list.length) {
+    tb.innerHTML = '<tr><td colspan="7" class="muted">暂无历史链接记录</td></tr>';
+    return;
+  }
+  tb.innerHTML = list.map(s => {
+    const dur = (s.ended_at || s.created_at) - s.created_at;
+    const reason = s.end_reason || 'closed';
+    const bClass = (reason === 'admin_revoked' || reason === 'token_revoked') ? 'b-err'
+      : (reason === 'ttl_expired' || reason === 'idle_expired') ? 'b-warn' : 'b-muted';
+    return `<tr>
+      <td><code>${esc(s.short_id)}</code></td>
+      <td>${esc(s.token_name)}</td>
+      <td>
+        <div>${esc(s.username)}@${esc(s.hostname)} <span class="muted">(${esc(s.os)})</span></div>
+        <div><code>${esc(s.cwd)}</code></div>
+        ${s.note ? `<div class="muted">${esc(s.note)}</div>` : ''}
+      </td>
+      <td><code>${esc(s.client_ip)}</code></td>
+      <td class="muted">${fmtTime(s.created_at)}<br>-> ${fmtTime(s.ended_at)} (${fmtDur(dur)})</td>
+      <td><span class="badge ${bClass}">${esc(reason)}</span></td>
+      <td>${s.mcp_calls}${s.last_tool ? `<div class="muted">${esc(s.last_tool)}</div>` : ''}</td>
+    </tr>`;
+  }).join('');
+}
+
+document.addEventListener('click', async (e) => {
+  const copyBtn = e.target.closest('[data-copy]');
+  if (copyBtn) {
+    copyText(copyBtn.getAttribute('data-copy'), copyBtn);
+    return;
+  }
+  const revSess = e.target.closest('[data-revoke-sess]');
+  if (revSess) {
+    const sid = revSess.getAttribute('data-revoke-sess');
+    if (!confirm(`确认立即作废并断开短链接 ${sid} ?`)) return;
+    await fetch(`/api/admin/sessions/${encodeURIComponent(sid)}/revoke`, { method: 'POST' });
+    loadOverview();
+    return;
+  }
+  const revTok = e.target.closest('[data-revoke-tok]');
+  if (revTok) {
+    const tid = revTok.getAttribute('data-revoke-tok');
+    if (!confirm(`确认吊销 Token #${tid} 并强制断开其所有活动链接?`)) return;
+    await fetch(`/api/admin/tokens/${encodeURIComponent(tid)}/revoke`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kick_sessions: true })
+    });
+    loadOverview();
+  }
+});
+
+document.getElementById('login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const token = document.getElementById('admin-token-input').value;
+  const res = await fetch('/api/admin/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token })
+  });
+  if (res.ok) {
+    document.getElementById('admin-token-input').value = '';
+    document.getElementById('login-err').textContent = '';
+    loadOverview();
+  } else {
+    document.getElementById('login-err').textContent = 'Admin Token 错误';
+  }
+});
+
+document.getElementById('create-tok-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const name = document.getElementById('tok-name').value.trim();
+  const ttl = document.getElementById('tok-ttl').value;
+  const max_session_ttl = document.getElementById('tok-max-sttl').value;
+  const res = await fetch('/api/admin/tokens', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, ttl: ttl || null, max_session_ttl: max_session_ttl || null })
+  });
+  const d = await res.json();
+  if (!res.ok) {
+    alert(d.error || '创建失败');
+    return;
+  }
+  document.getElementById('tok-name').value = '';
+  const cmd = `ttymcp --hub ${lastWsUrl} --token ${d.raw_token}`;
+  const box = document.getElementById('new-tok-box');
+  box.classList.remove('hidden');
+  box.innerHTML = `
+    <div><strong>新接入 Token 已签发（仅展示一次，请妥善保存）：</strong></div>
+    <div class="row" style="margin-top:6px">
+      <code>${esc(d.raw_token)}</code>
+      <button class="copy" data-copy="${esc(d.raw_token)}">复制 Token</button>
+      <button class="copy" data-copy="${esc(cmd)}">复制本地启动命令</button>
+    </div>
+    <div class="muted" style="margin-top:6px">本地启动示例: <code>${esc(cmd)}</code></div>
+  `;
+  loadOverview();
+});
+
+document.getElementById('btn-refresh').addEventListener('click', loadOverview);
+document.getElementById('btn-logout').addEventListener('click', async () => {
+  await fetch('/api/admin/logout', { method: 'POST' });
+  loadOverview();
+});
+document.getElementById('btn-prev').addEventListener('click', () => {
+  histOffset = Math.max(0, histOffset - PAGE_SIZE);
+  loadOverview();
+});
+document.getElementById('btn-next').addEventListener('click', () => {
+  histOffset += PAGE_SIZE;
+  loadOverview();
+});
+
+setInterval(() => {
+  if (document.getElementById('auto-refresh').checked &&
+      !document.getElementById('app-box').classList.contains('hidden')) {
+    loadOverview();
+  }
+}, 5000);
+
+loadOverview();
+</script>
+</body>
+</html>

@@ -1,0 +1,42 @@
+# 用户决策记录（偏好、硬约束与最佳实践）
+
+> 本文件纳入 Git 仓库跟踪，用于持续记录架构决策、偏好与约束。
+
+## 一、硬约束（Hard Constraints）
+
+1. **Agent 接入协议必须是 MCP Endpoint**：
+   - 短链接直接作为标准 MCP Server 端点供 Code Agent 接入。
+   - 除终端操作 Tools 外，**必须通过 MCP 协议本身提供上下文信息与其他资源说明**（`initialize.instructions`、`resources/list`、`resources/read`、`prompts`）。
+2. **免审批模型 + 本地全透明可观测**：
+   - **无需逐条审批**：将短链接交给 Code Agent 即代表信任与授权。
+   - **本地侧必须支持实时查看、完整记录、随时回放** Agent 在 TTY 中的一切操作。
+3. **部署拓扑（反代后置、不碰 SSL 证书）**：
+   - Hub 服务部署在 Caddy / Nginx 反向代理之后，Hub 仅监听明文 HTTP/WebSocket，**严禁在 Hub 内堆砌 SSL/ACME 证书管理逻辑**。
+   - 本地客户端需支持连接反代后的 `wss://`（以及开发态 `ws://`）。
+4. **Hub Token 体系、失效性与 Admin 后台**：
+   - 完整的 **Token 鉴权与失效机制**（客户端接入 Token 的签发/过期/吊销；短链接会话的 TTL 过期、空闲过期、断连失效、手动强制失效）。
+   - 提供**简洁的 Admin 后台**：可查看**所有活动链接（Active）与历史过往链接（History）**，并可管理接入 Token 与强制断开/吊销链接。
+5. **工程与流程铁律**：
+   - 保持简洁，拒绝过度工程化（Over-engineering）。
+   - 研发设计必须全面考虑边界与异常，不留隐患。
+   - 任务计划文件（`PLAN.md`）、决策记录（`DECISIONS.md`）与进度清单（`todo.check`）存放在工作区目录并**纳入 Git 仓库跟踪**（用户显式决策：便于跨会话与后续版本持续跟踪）。
+   - 反对盲目全面测试，仅对改动影响范围做**定向测试**（确需全面测试须先征得用户同意）。
+   - 推送远程主线后必须同步更新本地主线。
+
+## 二、技术偏好（Preferences）
+
+1. **语言与体积要求**：
+   - 偏好 **Rust / Zig** 编译型语言。
+   - **本地客户端极其看重二进制体积小巧**、启动快、零运行时拖累。
+2. **选型落地决策（Rust 极简双端架构）**：
+   - 当前环境具备稳定版 `rustc 1.98.1`（而本机 Zig 为 `0.17.0-dev` 开发快照，标准库 HTTP/TLS/Io 处于破坏性演进期，易留维护隐患）。
+   - 采用 **Rust Cargo Workspace**，对本地端实施极致瘦身约束：
+     - **本地端 (`ttymcp`)**：**禁用 `tokio` 等重型异步运行时、禁用 `clap` 派生宏、禁用重型依赖**；采用纯原生系统线程 + `libc::forkpty` + 轻量同步 WebSocket (`tungstenite` + 系统 `native-tls`) + 极简 JSON，配合 `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`，将单二进制控制在 **< 1 MB** 量级。
+     - **服务端 (`ttymcp-hub`)**：单二进制内嵌 SQLite 状态存储与单页零构建依赖的原生 HTML Admin 后台。
+
+## 三、设计最佳实践（Best Practices）
+
+1. **录制格式标准化**：本地端直接录制为通用 **asciicast v2 (`.cast`, NDJSON)** 格式，同时记录输出 `"o"`、Agent 输入 `"i"` 与 MCP 调用标记 `"m"`；客户端自带 `ttymcp replay` / `ttymcp records` 子命令，无需外部依赖即可倍速/原速回放。
+2. **本地紧急熔断体验**：本地默认处于**实时镜像观看模式（Watch Mode）**，用户在本地按下 `Ctrl-C` **立即切断 WebSocket 并销毁远端短链接**（防止误把 `Ctrl-C` 发进远端 Shell 而无法阻止失控 Agent）；可选 `-i` 协同输入模式（以 `Ctrl-]` 退出共享）。
+3. **反代穿透与保活**：Hub 支持 `--public-url`（及 `X-Forwarded-Proto/Host` 回退）生成外部短链接；内置 20s WebSocket Ping/Pong 保活与 SSE `X-Accel-Buffering: no`，彻底规避 Nginx/Caddy 默认 60s 空闲断连与响应缓冲隐患。
+4. **中文 UTF-8 截断与洪泛保护**：PTY 字节流在跨 `read()` 边界处保留尾部未完成 UTF-8 字节再解码，杜绝中文乱码；固定容量环形缓冲区（1MB）+ 单次 MCP 响应字节上限（默认 32KB）防止大日志撑爆内存或 Agent 上下文。

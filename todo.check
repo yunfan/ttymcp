@@ -1,0 +1,19 @@
+# ttymcp 任务进度清单 (todo.check)
+# 注意：按用户决策，本文件与 PLAN.md / DECISIONS.md 纳入 Git 仓库跟踪以便后续持续跟踪；网络中断恢复后请先读取这三个文件。
+
+- [x] 0.1 需求对齐与环境工具链勘察（rustc 1.98.1 / sqlite3 / openssl 就绪）
+- [x] 0.2 按用户最新决策将 PLAN.md、DECISIONS.md、todo.check 纳入仓库跟踪
+- [x] 0.3 撰写 DECISIONS.md（沉淀用户偏好、硬约束与最佳实践）
+- [x] 0.4 撰写 PLAN.md 与 todo.check（完整架构与防隐患设计）
+- [x] 1.1 初始化 Cargo Workspace（瘦身编译 profile：opt-level="z", lto=true, panic="abort", strip=true）与 .gitignore
+- [x] 1.2 实现 crates/proto（Hub<->Client WS JSON 协议帧、流式 UTF-8 安全解码器、ANSI 控制符剥离器）并做定向测试
+- [x] 2.1 实现 crates/hub SQLite 存储层（WAL、启动残留 active 自愈清理、tokens 表与 sessions 表 CRUD）
+- [x] 2.2 实现 crates/hub 会话管理器与后台巡检器（硬 TTL 到期、空闲超时、20s WS 心跳保活、强制吊销踢线）
+- [x] 2.3 实现 crates/hub WebSocket 接入端点 `/ws`（Bearer Token 校验、会话注册、RPC 多路复用请求转发）
+- [x] 2.4 实现 crates/hub MCP Endpoint（`/mcp/{short_id}` Streamable HTTP + `/mcp/{short_id}/sse` 兼容端点：initialize instructions、resources/list & read、prompts、tools/list & call）
+- [x] 2.5 实现 crates/hub Admin API 与内嵌单页 `/admin` 后台（Token 登录鉴权、活动链接列表与强制断开、过往历史链接列表、接入 Token 签发与吊销）
+- [x] 3.1 实现 crates/client 本地 PTY 引擎（`libc::forkpty`、终端尺寸同步、1MB 环形输出缓冲区、子进程组 SIGHUP 安全回收防孤儿进程）
+- [x] 3.2 实现 crates/client asciicast v2 录制器（`0600` 权限、实时记录 o/i/m 事件）与 `records` / `replay` 子命令（倍速、最大空闲跳过、`--cat` 模式）
+- [x] 3.3 实现 crates/client `share` 主循环（`ws://` & `wss://` 连接、上下文 `--note` 与白名单 `--resource` 按需读取响应、默认 Watch 模式 `Ctrl-C` 紧急熔断与 `-i` 协同模式 `Ctrl-]` 退出）并检查 release 二进制体积（ttymcp=721KB, ttymcp-hub=1.2MB）
+- [x] 4.1 定向联调测试（Token 签发 -> Client 暴露 PTY + 挂载资源 -> MCP initialize/resources/tools 完整调用 -> Admin 活动与强制失效 -> 本地 `.cast` 回放验证）
+- [x] 4.2 编写简洁清晰的 README.md（架构说明、快速上手、Caddy/Nginx 反代配置模板、MCP 接入配置示例）并整理仓库文件状态
