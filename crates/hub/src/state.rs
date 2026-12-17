@@ -184,6 +184,15 @@ impl HubState {
         count
     }
 
+    /// Gracefully close all active WebSocket and SSE streams during daemon stop/restart
+    /// so `systemctl stop` / `systemctl restart` finishes immediately without waiting for TimeoutStopSec.
+    pub fn shutdown_all(&self) {
+        let ids: Vec<String> = self.sessions.read().unwrap().keys().cloned().collect();
+        for id in ids {
+            self.terminate_session(&id, "hub_restarted");
+        }
+    }
+
     pub fn create_admin_cookie(&self, raw_admin_token: &str) -> Option<String> {
         if !ct_eq(
             raw_admin_token.trim().as_bytes(),

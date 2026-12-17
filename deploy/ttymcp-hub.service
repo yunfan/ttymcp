@@ -1,0 +1,30 @@
+[Unit]
+Description=ttymcp WebSocket Hub & MCP Gateway
+Documentation=https://cnb.cool/geek42.info/ttymcp
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 如需以独立低权限系统用户运行，可取消下一行注释并先执行:
+# sudo useradd --system --no-create-home --shell /usr/sbin/nologin ttymcp
+# User=ttymcp
+
+EnvironmentFile=/etc/ttymcp/hub.env
+StateDirectory=ttymcp
+WorkingDirectory=/var/lib/ttymcp
+ExecStart=/usr/local/bin/ttymcp-hub
+
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+LimitNOFILE=65535
+
+# 基础安全隔离（仅允许写入 /var/lib/ttymcp）
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -170,6 +170,7 @@ async fn main() {
     let state = HubState::new(parsed.config, db);
     state.spawn_reaper();
 
+    let shutdown_state = std::sync::Arc::clone(&state);
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/ws", get(ws::ws_handler))
@@ -223,7 +224,7 @@ async fn main() {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal());
+    .with_graceful_shutdown(shutdown_signal(shutdown_state));
 
     if let Err(e) = serve_fut.await {
         eprintln!("[ttymcp-hub] server error: {e}");
@@ -231,7 +232,21 @@ async fn main() {
     }
 }
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    eprintln!("\n[ttymcp-hub] shutting down...");
+async fn shutdown_signal(state: std::sync::Arc<HubState>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = sigterm.recv() => {},
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+
+    eprintln!("\n[ttymcp-hub] shutting down, closing active tunnels...");
+    state.shutdown_all();
 }

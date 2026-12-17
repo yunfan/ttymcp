@@ -72,58 +72,61 @@ cargo build --release -p ttymcp       # 仅编译本地端 -> target/release/tty
 
 ## 分端部署与使用指南
 
-### 一、服务端部署（`ttymcp-hub` + Caddy）
+### 一、服务端部署（`ttymcp-hub` + systemd + Caddy）
 
-1. **安装二进制与准备数据目录**：
+仓库 [deploy/](file:///home/jyf/repo/ttymcp/deploy) 目录已提供现成的配置文件模板：
+- `deploy/ttymcp-hub.service`：systemd 服务单元（含 `StateDirectory` 自动建库目录、沙箱隔离与平滑退出）
+- `deploy/hub.env.example`：环境变量配置模板
+- `deploy/Caddyfile.example`：Caddy 反向代理配置模板（含独立域名与二级子路径两种方案）
+
+1. **安装二进制与 systemd 配置**：
    ```bash
    sudo install -m 0755 target/release/ttymcp-hub /usr/local/bin/ttymcp-hub
-   sudo mkdir -p /var/lib/ttymcp /etc/ttymcp
+   sudo install -d -m 0755 /etc/ttymcp
+   sudo install -m 0600 deploy/hub.env.example /etc/ttymcp/hub.env
+   sudo install -m 0644 deploy/ttymcp-hub.service /etc/systemd/system/ttymcp-hub.service
    ```
 
-2. **创建环境变量文件 `/etc/ttymcp/hub.env`**（权限设为 `0600`，避免密码暴露在 `ps` 进程参数中）：
+2. **修改 `/etc/ttymcp/hub.env` 中的管理密码**：
    ```bash
-   sudo tee /etc/ttymcp/hub.env >/dev/null <<'EOF'
-   TTYMCP_LISTEN=127.0.0.1:8787
-   TTYMCP_DB=/var/lib/ttymcp/hub.db
-   TTYMCP_ADMIN_TOKEN=请替换为高强度随机密码
-   TTYMCP_DEFAULT_TTL=1h
-   TTYMCP_MAX_TTL=24h
-   TTYMCP_IDLE_TIMEOUT=30m
-   EOF
-   sudo chmod 600 /etc/ttymcp/hub.env
+   # 生成随机高强度密码并编辑 /etc/ttymcp/hub.env 填入 TTYMCP_ADMIN_TOKEN
+   openssl rand -base64 24
+   sudo vim /etc/ttymcp/hub.env
    ```
 
-3. **配置 systemd 服务 `/etc/systemd/system/ttymcp-hub.service`**：
-   ```ini
-   [Unit]
-   Description=ttymcp WebSocket Hub & MCP Gateway
-   After=network.target
-
-   [Service]
-   Type=simple
-   EnvironmentFile=/etc/ttymcp/hub.env
-   WorkingDirectory=/var/lib/ttymcp
-   ExecStart=/usr/local/bin/ttymcp-hub
-   Restart=on-failure
-   RestartSec=3
-
-   [Install]
-   WantedBy=multi-user.target
-   ```
-   启动并设为开机自启：
+3. **启动并管理 systemd 服务**：
    ```bash
    sudo systemctl daemon-reload
    sudo systemctl enable --now ttymcp-hub
+
+   # 常用运维命令：
+   sudo systemctl status ttymcp-hub          # 查看运行状态
+   sudo journalctl -u ttymcp-hub -f          # 实时查看服务日志
+   sudo systemctl restart ttymcp-hub         # 修改 /etc/ttymcp/hub.env 后平滑重启
+   sudo systemctl stop ttymcp-hub            # 停止服务（自动通知并断开当前在线隧道）
    ```
 
-4. **配置 Caddy 反向代理（`/etc/caddy/Caddyfile`）**：
+4. **配置 Caddy 反向代理（参考 `deploy/Caddyfile.example`）**：
+   在 `/etc/caddy/Caddyfile` 中加入：
    ```caddyfile
    tty.example.com {
-       reverse_proxy 127.0.0.1:8787
+       encode zstd gzip
+
+       @mcp_sse path /mcp/*/sse
+       handle @mcp_sse {
+           reverse_proxy 127.0.0.1:8787 {
+               flush_interval -1
+           }
+       }
+
+       handle {
+           reverse_proxy 127.0.0.1:8787
+       }
    }
    ```
-   重载 Caddy（自动签发 HTTPS 证书并透传 `Host` / `X-Forwarded-Proto`）：
+   校验并重载 Caddy：
    ```bash
+   sudo caddy validate --config /etc/caddy/Caddyfile
    sudo systemctl reload caddy
    ```
    > **关于 Host / `TTYMCP_PUBLIC_URL`**：配合 Caddy 独立域名反代时，**无需**在 Hub 上配置 `--public-url`（或 `TTYMCP_PUBLIC_URL`），Hub 会自动根据 Caddy 注入的 `X-Forwarded-Proto` 与 `X-Forwarded-Host` / `Host` 拼出 `https://tty.example.com/mcp/<short_id>`。仅当挂在二级子路径下（如 Caddy `handle_path /ttymcp/*` 剥离了前缀）或多域名希望固定单一出口域名时，才需显式设置 `TTYMCP_PUBLIC_URL=https://example.com/ttymcp`。
@@ -190,11 +193,22 @@ cargo build --release -p ttymcp       # 仅编译本地端 -> target/release/tty
 
 Hub 内置 20 秒 WebSocket 心跳保活与 `X-Accel-Buffering: no` 响应头，直接挂在 Caddy 或 Nginx 后即可：
 
-### Caddy (`Caddyfile`)
+### Caddy (`Caddyfile`，完整版见 `deploy/Caddyfile.example`)
 
 ```caddyfile
 tty.example.com {
-    reverse_proxy 127.0.0.1:8787
+    encode zstd gzip
+
+    @mcp_sse path /mcp/*/sse
+    handle @mcp_sse {
+        reverse_proxy 127.0.0.1:8787 {
+            flush_interval -1
+        }
+    }
+
+    handle {
+        reverse_proxy 127.0.0.1:8787
+    }
 }
 ```
 

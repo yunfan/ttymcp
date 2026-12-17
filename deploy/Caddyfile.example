@@ -1,0 +1,34 @@
+# ============================================================================
+# 方案 A（推荐）：独立域名 / 子域名部署
+# - Caddy 自动申请并续期 HTTPS 证书
+# - 自动支持 WebSocket (/ws) 升级与 MCP Streamable HTTP / SSE 流式传输
+# - 自动注入 X-Forwarded-Proto 与 Host，Hub 侧无需配置 TTYMCP_PUBLIC_URL
+# ============================================================================
+tty.example.com {
+    encode zstd gzip
+
+    # MCP SSE 端点禁用压缩缓冲，确保流式事件实时下发
+    @mcp_sse path /mcp/*/sse
+    handle @mcp_sse {
+        reverse_proxy 127.0.0.1:8787 {
+            flush_interval -1
+        }
+    }
+
+    handle {
+        reverse_proxy 127.0.0.1:8787
+    }
+}
+
+# ============================================================================
+# 方案 B（可选）：挂载在已有域名的二级子路径下（例如 https://example.com/ttymcp/...）
+# 注意：使用 handle_path 剥离前缀时，必须在 /etc/ttymcp/hub.env 中显式设置：
+#   TTYMCP_PUBLIC_URL=https://example.com/ttymcp
+# ============================================================================
+# example.com {
+#     handle_path /ttymcp/* {
+#         reverse_proxy 127.0.0.1:8787 {
+#             flush_interval -1
+#         }
+#     }
+# }
