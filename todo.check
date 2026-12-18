@@ -34,4 +34,4 @@
 - [x] 7.3 按用户决策采用公开库免费原生 Runner（`ubuntu-22.04` + `ubuntu-22.04-arm` + `macos-14`）精简 `release.yml`，重推 `v0.1.0` 并确认 GitHub Release 成功出包
 - [x] 7.4 为客户端增加 `musl` 纯静态编译支持（内置根证书、Android Termux 无 `/etc/resolv.conf` 时 UDP DNS 回退与 `$PREFIX` Shell 自动探测）
 - [x] 7.5 收敛 GitHub Release 产物矩阵（服务端仅 `linux-x86_64`；客户端 `linux-x86_64`、`linux-arm64`、`darwin-arm64`、`linux-arm64-static`）并补全网页 `Run workflow` 输入版本号直接紧急发版能力，重发 `v0.1.0` 验证
-- [x] 7.6 记录「每次任务完成后按本机 CPU 特性在本地编译 Linux x86_64 客户端与服务端 release 二进制」硬约束并执行本地双端原生编译
+- [x] 7.6 记录「每次任务完成后按本机系统与架构（Linux x86_64 常规 `cargo build --release`，不绑微架构指令集）在本地编译客户端与服务端二进制」硬约束并重新执行通用编译

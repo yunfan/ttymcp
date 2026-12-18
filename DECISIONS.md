@@ -30,7 +30,7 @@
    - 任务计划文件（`PLAN.md`）、决策记录（`DECISIONS.md`）与进度清单（`todo.check`）存放在工作区目录并**纳入 Git 仓库跟踪**（用户显式决策：便于跨会话与后续版本持续跟踪）。
    - 反对盲目全面测试，仅对改动影响范围做**定向测试**（确需全面测试须先征得用户同意）。
    - 推送远程主线后必须同步更新本地主线。
-   - **本地收尾编译硬约束**：**每次任务或代码修改完成后，必须在当前开发者本地机器上按本机 CPU 特性（`RUSTFLAGS="-C target-cpu=native"`，Linux `x86_64`）完整编译客户端 `ttymcp` 与服务端 `ttymcp-hub` 的 `release` 二进制**，确保本地 `target/release/` 下的双端产物始终处于最新可直接运行状态。
+   - **本地收尾编译硬约束**：**每次任务或代码修改完成后，必须在当前开发者本地机器上按本机操作系统与处理器架构（如当前为 Linux `x86_64`，直接执行常规 `cargo build --release` 即可，不绑定 `target-cpu=native` 微架构指令集，也不在本地交叉编译其它平台）编译出客户端 `ttymcp` 与服务端 `ttymcp-hub` 的通用 `release` 二进制**，确保 `target/release/` 产物既可在本机运行也可直接拷贝至同架构服务器使用。
    - **双远端分工与精准产物矩阵（CNB 日常高速开发 + GitHub Release 精准发包）**：
      - **`cnb`** (`https://cnb.cool/geek42.info/ttymcp`)：作为本地 `main` 默认上游，用于日常高频同步（国内访问速度快）。
      - **`github`** (`git@github.com:yunfan/ttymcp.git`)：作为发布目标仓库，支持 **`v*` 标签自动发版** 与 **网页端 `Run workflow` 填入版本号一键紧急发版**（`workflow_dispatch` 同样直出 Release 下载包）。
