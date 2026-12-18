@@ -168,10 +168,11 @@ jobs:
       - name: Prune obsolete assets on existing release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          for asset in $(gh release view "$TAG" --json assets -q '.assets[].name'); do
+          for asset in $(gh release view "$TAG" -R "$REPO" --json assets -q '.assets[].name'); do
             if [ ! -f "release-assets/$asset" ]; then
-              gh release delete-asset "$TAG" "$asset" --yes
+              gh release delete-asset "$TAG" "$asset" -R "$REPO" --yes
             fi
           done
