@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "紧急发版标签名（如 v0.1.1 或 v0.1.0-hotfix1）"
+        description: "紧急发版标签名（如 v1.0.1 或 v1.0.0-hotfix1）"
         required: true
-        default: "v0.1.0"
+        default: "v1.0.0"
       prerelease:
         description: "是否标记为预发布/紧急测试版 (Pre-release)"
         type: boolean

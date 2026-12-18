@@ -35,3 +35,4 @@
 - [x] 7.4 为客户端增加 `musl` 纯静态编译支持（内置根证书、Android Termux 无 `/etc/resolv.conf` 时 UDP DNS 回退与 `$PREFIX` Shell 自动探测）
 - [x] 7.5 收敛 GitHub Release 产物矩阵（服务端仅 `linux-x86_64`；客户端 `linux-x86_64`、`linux-arm64`、`darwin-arm64`、`linux-arm64-static`）并补全网页 `Run workflow` 输入版本号直接紧急发版能力，重发 `v0.1.0` 验证
 - [x] 7.6 记录「每次任务完成后按本机系统与架构（Linux x86_64 常规 `cargo build --release`，不绑微架构指令集）在本地编译客户端与服务端二进制」硬约束并重新执行通用编译
+- [x] 8.1 升级大版本号至 `1.0.0` (`v1.0.0`)，在本地编译通用 Linux `x86_64` 客户端与服务端 release 二进制，同步推送至 `cnb` 并发布 `v1.0.0` 到 `github`

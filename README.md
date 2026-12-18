@@ -36,15 +36,15 @@
 
 ```bash
 # 示例 1：Linux x86_64 下载本地客户端
-curl -fsSL https://github.com/yunfan/ttymcp/releases/latest/download/ttymcp-v0.1.0-linux-x86_64.tar.gz | tar -xz
+curl -fsSL https://github.com/yunfan/ttymcp/releases/latest/download/ttymcp-v1.0.0-linux-x86_64.tar.gz | tar -xz
 sudo install -m 0755 ttymcp /usr/local/bin/ttymcp
 
 # 示例 2：Android Termux 下载纯静态 ARM64 客户端
-curl -fsSL https://github.com/yunfan/ttymcp/releases/latest/download/ttymcp-v0.1.0-linux-arm64-static.tar.gz | tar -xz
+curl -fsSL https://github.com/yunfan/ttymcp/releases/latest/download/ttymcp-v1.0.0-linux-arm64-static.tar.gz | tar -xz
 install -m 0755 ttymcp "$PREFIX/bin/ttymcp"
 ```
 
-> **双仓库发版与紧急发版**：日常开发使用国内高速 `cnb` 远端同步（`git push cnb main`）。发版有两种方式：① 命令行打 `v*` 标签推送到 `github`（`git push github main && git tag v0.1.1 && git push cnb v0.1.1 && git push github v0.1.1`）；② **紧急发版**：直接在 GitHub 网页 `Actions -> Release Binaries` 右上角点击 **`Run workflow`**，填入标签名即可一键构建并发布到 GitHub Releases。
+> **双仓库发版与紧急发版**：日常开发使用国内高速 `cnb` 远端同步（`git push cnb main`）。发版有两种方式：① 命令行打 `v*` 标签推送到 `github`（`git push github main && git tag v1.0.1 && git push cnb v1.0.1 && git push github v1.0.1`）；② **紧急发版**：直接在 GitHub 网页 `Actions -> Release Binaries` 右上角点击 **`Run workflow`**，填入标签名即可一键构建并发布到 GitHub Releases。
 
 ---
 
