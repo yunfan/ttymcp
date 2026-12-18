@@ -1,7 +1,7 @@
 use crate::crypto::{ct_eq, random_base62, unix_now};
 use crate::db::Db;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -13,9 +13,6 @@ pub struct HubConfig {
     pub public_url: Option<String>,
     pub db_path: String,
     pub admin_token: String,
-    pub default_ttl_sec: u64,
-    pub max_ttl_sec: u64,
-    pub default_idle_sec: u64,
     pub grace_sec: u64,
 }
 
@@ -33,9 +30,37 @@ pub enum RpcCallError {
     Closed(String),
 }
 
+pub fn session_mcp_path(path_prefix: Option<&str>, short_id: &str) -> String {
+    match path_prefix.filter(|p| !p.is_empty()) {
+        Some(p) => format!("/mcp/{p}/{short_id}"),
+        None => format!("/mcp/{short_id}"),
+    }
+}
+
+pub fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub struct LiveSession {
     pub short_id: String,
+    pub path_prefix: Option<String>,
     pub token_id: i64,
+    /// Mandatory secret password/Bearer token required to call `/mcp/...` on this session.
+    pub access_token: String,
+    /// Burn-after-reading token for `/once/<once_token>` credential handoff.
+    pub once_token: String,
+    pub once_consumed: AtomicBool,
     pub resume_secret: String,
     pub hostname: String,
     pub username: String,
@@ -59,6 +84,17 @@ pub struct LiveSession {
 }
 
 impl LiveSession {
+    pub fn mcp_path(&self) -> String {
+        session_mcp_path(self.path_prefix.as_deref(), &self.short_id)
+    }
+
+    pub fn verify_mcp_access_token(&self, candidate: Option<&str>) -> bool {
+        let Some(c) = candidate.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        ct_eq(c.as_bytes(), self.access_token.as_bytes())
+    }
+
     pub fn touch(&self, now: i64) {
         self.last_active_at.store(now, Ordering::Relaxed);
     }
@@ -128,21 +164,121 @@ impl LiveSession {
     }
 }
 
+pub struct RuntimePolicy {
+    pub allow_anonymous: bool,
+    pub default_ttl_sec: u64,
+    pub max_ttl_sec: u64,
+    pub max_idle_sec: u64,
+}
+
 pub struct HubState {
     pub config: HubConfig,
     pub db: Db,
     pub sessions: RwLock<HashMap<String, Arc<LiveSession>>>,
+    once_index: RwLock<HashMap<String, String>>,
+    allow_anonymous: AtomicBool,
+    default_ttl_sec: AtomicU64,
+    max_ttl_sec: AtomicU64,
+    max_idle_sec: AtomicU64,
     admin_cookies: Mutex<HashMap<String, i64>>,
 }
 
 impl HubState {
-    pub fn new(config: HubConfig, db: Db) -> Arc<Self> {
+    pub fn new(config: HubConfig, db: Db, policy: RuntimePolicy) -> Arc<Self> {
         Arc::new(Self {
             config,
             db,
             sessions: RwLock::new(HashMap::new()),
+            once_index: RwLock::new(HashMap::new()),
+            allow_anonymous: AtomicBool::new(policy.allow_anonymous),
+            default_ttl_sec: AtomicU64::new(policy.default_ttl_sec),
+            max_ttl_sec: AtomicU64::new(policy.max_ttl_sec),
+            max_idle_sec: AtomicU64::new(policy.max_idle_sec),
             admin_cookies: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn is_anonymous_allowed(&self) -> bool {
+        self.allow_anonymous.load(Ordering::Relaxed)
+    }
+
+    pub fn default_ttl_sec(&self) -> u64 {
+        self.default_ttl_sec.load(Ordering::Relaxed)
+    }
+
+    pub fn max_ttl_sec(&self) -> u64 {
+        self.max_ttl_sec.load(Ordering::Relaxed)
+    }
+
+    pub fn max_idle_sec(&self) -> u64 {
+        self.max_idle_sec.load(Ordering::Relaxed)
+    }
+
+    pub fn set_anonymous_allowed(&self, allow: bool) -> Result<(), String> {
+        self.db.set_bool_setting("allow_anonymous", allow)?;
+        self.allow_anonymous.store(allow, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn update_timeout_limits(
+        &self,
+        default_ttl_sec: u64,
+        max_ttl_sec: u64,
+        max_idle_sec: u64,
+    ) -> Result<(), String> {
+        if max_ttl_sec < 30 {
+            return Err("最大总超时限制不能小于 30 秒".into());
+        }
+        if default_ttl_sec < 30 {
+            return Err("默认总超时不能小于 30 秒".into());
+        }
+        if default_ttl_sec > max_ttl_sec {
+            return Err("默认总超时不能大于最大总超时限制".into());
+        }
+        if max_idle_sec > 0 && max_idle_sec < 30 {
+            return Err("最大空闲超时限制需为 0（不限）或不少于 30 秒".into());
+        }
+        self.db.set_u64_setting("default_ttl_sec", default_ttl_sec)?;
+        self.db.set_u64_setting("max_ttl_sec", max_ttl_sec)?;
+        self.db.set_u64_setting("max_idle_sec", max_idle_sec)?;
+        self.default_ttl_sec.store(default_ttl_sec, Ordering::SeqCst);
+        self.max_ttl_sec.store(max_ttl_sec, Ordering::SeqCst);
+        self.max_idle_sec.store(max_idle_sec, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn register_once_token(&self, once_token: String, short_id: String) {
+        self.once_index.write().unwrap().insert(once_token, short_id);
+    }
+
+    /// Check whether a one-time link is still valid WITHOUT consuming it (used for HEAD & browser GET button).
+    pub fn peek_once_token(&self, once_token: &str) -> Option<Arc<LiveSession>> {
+        let short_id = self.once_index.read().unwrap().get(once_token).cloned()?;
+        let live = self.get_live(&short_id)?;
+        let now = unix_now();
+        if let Some(reason) = live.is_expired(now) {
+            self.terminate_session(&short_id, reason);
+            return None;
+        }
+        if live.once_consumed.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(live)
+    }
+
+    /// Atomically consume a one-time link (burn-after-reading). Returns `Some(session)` for the FIRST caller only.
+    pub fn consume_once_token(&self, once_token: &str) -> Option<Arc<LiveSession>> {
+        let short_id = self.once_index.write().unwrap().remove(once_token)?;
+        let live = self.get_live(&short_id)?;
+        let now = unix_now();
+        if let Some(reason) = live.is_expired(now) {
+            self.terminate_session(&short_id, reason);
+            return None;
+        }
+        if live.once_consumed.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        Some(live)
     }
 
     pub fn get_live(&self, short_id: &str) -> Option<Arc<LiveSession>> {
@@ -153,6 +289,7 @@ impl HubState {
         let removed = self.sessions.write().unwrap().remove(short_id);
         self.db.close_session(short_id, reason, unix_now());
         if let Some(sess) = removed {
+            self.once_index.write().unwrap().remove(&sess.once_token);
             let ws_tx = sess.ws_tx.lock().unwrap().take();
             if let Some(tx) = ws_tx {
                 let reason_owned = reason.to_string();
@@ -254,6 +391,34 @@ impl HubState {
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.config.listen);
         format!("{proto}://{host}")
+    }
+
+    /// Resolve `(public_base, ws_url)` where `ws_url` ends with `/ws`.
+    pub fn resolve_urls(&self, headers: &axum::http::HeaderMap) -> (String, String) {
+        let public_base = self.resolve_public_base(headers);
+        let ws_base = if let Some(rest) = public_base.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = public_base.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            format!("ws://{public_base}")
+        };
+        (public_base, format!("{ws_base}/ws"))
+    }
+
+    /// Extract optional subpath prefix from `public_url` (e.g. `https://example.com/ttymcp` -> `"/ttymcp"`).
+    pub fn public_subpath(&self) -> String {
+        let Some(ref u) = self.config.public_url else {
+            return String::new();
+        };
+        let rest = u
+            .strip_prefix("https://")
+            .or_else(|| u.strip_prefix("http://"))
+            .unwrap_or(u);
+        match rest.find('/') {
+            Some(idx) => rest[idx..].trim_end_matches('/').to_string(),
+            None => String::new(),
+        }
     }
 
     /// Background reaper enforcing Hard TTL, Idle Timeout, WS Reconnect Grace Expiry, and Cookie cleanup.

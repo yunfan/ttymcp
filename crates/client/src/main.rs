@@ -17,7 +17,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tungstenite::Message;
 use ttymcp_proto::{
-    ClientMsg, HubMsg, ResourceDecl, RpcOp, RpcResult, parse_duration_sec, resolve_special_key,
+    ClientMsg, HubMsg, MECHANISM_INTRO, ResourceDecl, RpcOp, RpcResult, format_duration_human,
+    parse_duration_sec, resolve_special_key,
 };
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -93,26 +94,27 @@ impl Drop for RawTerminalGuard {
 
 fn print_usage() {
     eprintln!(
-        "ttymcp v{} — Expose local PTY over WebSocket Hub as a temporary MCP Endpoint.\n\n\
-         USAGE:\n\
-           ttymcp [share] --hub <WS_URL> --token <TOKEN> [OPTIONS]\n\
-           ttymcp records [--dir <DIR>]\n\
-           ttymcp replay [FILE_OR_ID|latest] [--speed <X>] [--max-idle <SEC>] [--cat] [--show-markers]\n\n\
-         SHARE OPTIONS:\n\
-           --hub <WS_URL>           Hub URL, e.g. wss://tty.example.com/ws [env: TTYMCP_HUB]\n\
-           --token <TOKEN>          Client access token [env: TTYMCP_TOKEN]\n\
-           --ttl <DUR>              Requested short-link TTL, e.g. 30m, 2h (default: hub default)\n\
-           --idle-timeout <DUR>     Session idle timeout, e.g. 20m\n\
-           --shell <PATH>           Shell executable (default: $SHELL or /bin/sh)\n\
-           --cwd <DIR>              Initial working directory (default: current directory)\n\
-           --note <TEXT>            Context instructions exposed to Code Agent via MCP\n\
-           --note-file <PATH>       Read context instructions from file\n\
-           --resource <[NAME=]PATH> Expose read-only file as MCP resource `tty://files/<NAME>` (repeatable)\n\
-           --record <PATH>          Custom asciicast (.cast) output path\n\
-           --no-record              Disable local session recording\n\
-           -i, --interactive        Allow typing locally into the shared PTY (exit sharing with Ctrl-])\n\
-                                    Default is Watch Mode: local Ctrl-C immediately closes & revokes link!\n\
-           -h, --help               Show this help",
+        "ttymcp v{} — Expose local PTY over WebSocket Hub as a password-protected MCP Endpoint.\n\n\
+USAGE:\n  \
+  ttymcp [share] --hub <WS_URL> [--token <OPEN_TOKEN>] [OPTIONS]\n  \
+  ttymcp records [--dir <DIR>]\n  \
+  ttymcp replay [FILE_OR_ID|latest] [--speed <X>] [--max-idle <SEC>] [--cat] [--show-markers]\n\n\
+SHARE OPTIONS:\n  \
+  --hub <WS_URL>           Hub URL, e.g. wss://tty.example.com/ws [env: TTYMCP_HUB]\n  \
+  --token <OPEN_TOKEN>     Opening token [env: TTYMCP_TOKEN] (optional when hub allows anonymous opening)\n  \
+  -t, --timeout, --ttl <D> Requested session timeout, e.g. 30m, 2h (must not exceed hub admin limit)\n  \
+  --idle-timeout <DUR>     Requested idle timeout, e.g. 20m (must not exceed hub admin limit)\n  \
+  --password <SECRET>      Optional custom MCP access password (auto-generated if omitted)\n  \
+  --shell <PATH>           Shell executable (default: $SHELL or /bin/sh)\n  \
+  --cwd <DIR>              Initial working directory (default: current directory)\n  \
+  --note <TEXT>            Context instructions exposed to Code Agent via MCP\n  \
+  --note-file <PATH>       Read context instructions from file\n  \
+  --resource <[NAME=]PATH> Expose read-only file as MCP resource `tty://files/<NAME>` (repeatable)\n  \
+  --record <PATH>          Custom asciicast (.cast) output path\n  \
+  --no-record              Disable local session recording\n  \
+  --readonly               Disable local keyboard input (watch-only; Ctrl-C revokes immediately)\n  \
+                           Default is Interactive Co-op Mode: type normally, exit shell or press Ctrl-] to stop.\n  \
+  -h, --help               Show this help",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -125,16 +127,17 @@ struct LocalResource {
 
 struct ShareOpts {
     hub_url: String,
-    token: String,
+    token: Option<String>,
     ttl_sec: Option<u64>,
     idle_timeout_sec: Option<u64>,
+    access_token: Option<String>,
     shell: String,
     cwd: PathBuf,
     note: Option<String>,
     resources: Vec<LocalResource>,
     record_path: Option<PathBuf>,
     no_record: bool,
-    interactive: bool,
+    readonly: bool,
 }
 
 fn main() {
@@ -212,6 +215,7 @@ fn parse_share_opts(args: &[String]) -> Result<ShareOpts, String> {
     let mut token = std::env::var("TTYMCP_TOKEN").ok();
     let mut ttl_sec = None;
     let mut idle_timeout_sec = None;
+    let mut access_token = None;
     let mut shell = std::env::var("SHELL")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -221,20 +225,27 @@ fn parse_share_opts(args: &[String]) -> Result<ShareOpts, String> {
     let mut resources: Vec<LocalResource> = Vec::new();
     let mut record_path = None;
     let mut no_record = false;
-    let mut interactive = false;
+    let mut readonly = false;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--hub" => hub_url = Some(it.next().ok_or("missing value for --hub")?.clone()),
             "--token" => token = Some(it.next().ok_or("missing value for --token")?.clone()),
-            "--ttl" => {
-                let v = it.next().ok_or("missing value for --ttl")?;
+            "-t" | "--timeout" | "--ttl" => {
+                let v = it.next().ok_or("missing value for --timeout/--ttl")?;
                 ttl_sec = Some(parse_duration_sec(v)?);
             }
-            "--idle-timeout" => {
+            "--idle-timeout" | "--idle" => {
                 let v = it.next().ok_or("missing value for --idle-timeout")?;
                 idle_timeout_sec = Some(parse_duration_sec(v)?);
+            }
+            "--password" | "--access-token" => {
+                access_token = Some(
+                    it.next()
+                        .ok_or("missing value for --password/--access-token")?
+                        .clone(),
+                );
             }
             "--shell" => shell = it.next().ok_or("missing value for --shell")?.clone(),
             "--cwd" => cwd = PathBuf::from(it.next().ok_or("missing value for --cwd")?),
@@ -255,15 +266,17 @@ fn parse_share_opts(args: &[String]) -> Result<ShareOpts, String> {
                 ));
             }
             "--no-record" => no_record = true,
-            "-i" | "--interactive" => interactive = true,
+            "--readonly" | "--watch" => readonly = true,
+            "-i" | "--interactive" => readonly = false,
             other => return Err(format!("unknown argument: '{other}' (use --help)")),
         }
     }
 
     let hub_url =
         hub_url.ok_or("missing --hub <WS_URL> (or set TTYMCP_HUB environment variable)")?;
-    let token =
-        token.ok_or("missing --token <TOKEN> (or set TTYMCP_TOKEN environment variable)")?;
+    let token = token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
 
     if !cwd.is_dir() {
         return Err(format!("--cwd '{}' is not a valid directory", cwd.display()));
@@ -289,13 +302,16 @@ fn parse_share_opts(args: &[String]) -> Result<ShareOpts, String> {
         token,
         ttl_sec,
         idle_timeout_sec,
+        access_token: access_token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         shell,
         cwd,
         note,
         resources,
         record_path,
         no_record,
-        interactive,
+        readonly,
     })
 }
 
@@ -390,17 +406,21 @@ fn run_share_cmd(args: &[String]) -> Result<(), String> {
         rows,
         ttl_sec: opts.ttl_sec,
         idle_timeout_sec: opts.idle_timeout_sec,
+        access_token: opts.access_token.clone(),
         note: opts.note.clone(),
         resources: res_decls.clone(),
         resume_short_id: None,
         resume_secret: None,
     };
 
-    let (mut ws, reply) = connect_and_register(&ws_url, &opts.token, &reg_msg)?;
+    let (mut ws, reply) = connect_and_register(&ws_url, opts.token.as_deref(), &reg_msg)?;
     let HubMsg::Registered {
         short_id,
         mcp_url,
         sse_url,
+        access_token,
+        once_url,
+        intro,
         expires_at,
         idle_timeout_sec,
         resume_secret,
@@ -428,7 +448,60 @@ fn run_share_cmd(args: &[String]) -> Result<(), String> {
         )?))
     };
 
+    let intro_text = if intro.trim().is_empty() {
+        MECHANISM_INTRO
+    } else {
+        intro.as_str()
+    };
+    let ttl_rem = (expires_at - unix_now_sec()).max(0) as u64;
+    let idle_str = if idle_timeout_sec == 0 {
+        "不限".into()
+    } else {
+        format_duration_human(idle_timeout_sec)
+    };
+    let exit_hint = if !opts.readonly {
+        "双向可输入（本地正常敲命令；输入 exit 或按 Ctrl-] 结束共享并销毁接口）"
+    } else {
+        "只读观看模式（按 Ctrl-C 立即断开并销毁接口）"
+    };
+
+    // Print connection credentials BEFORE entering raw mode or spawning PTY so layout stays crisp
+    eprintln!("========================================================================");
+    eprintln!(" ttymcp 终端共享已开启");
+    eprintln!(" 机制简介   : {intro_text}");
+    eprintln!(" MCP 入口   : {mcp_url}");
+    eprintln!(" 兼容 SSE   : {sse_url}");
+    eprintln!(" 访问 Token : {access_token}  (HTTP Header: Authorization: Bearer {access_token})");
+    if let Some(ref once) = once_url {
+        eprintln!(" 一次性链接 : {once}  (访问方提取一次即焚)");
+    }
+    eprintln!(
+        " 超时设置   : 总超时 ~{} | 空闲超时 {}",
+        format_duration_human(ttl_rem),
+        idle_str
+    );
+    if let Some(ref rec) = recorder {
+        eprintln!(" 本地录像   : {}", rec.path().display());
+    }
+    eprintln!(" 本地操作   : {exit_hint}");
+    if let Some(ref once) = once_url {
+        eprintln!("------------------------------------------------------------------------");
+        eprintln!(" [发给 Code Agent 的提示词]");
+        eprintln!();
+        eprintln!(
+            "请访问一次性短链接 {once} 获取本地共享终端的 MCP 接入信息（仅可读取一次，读取后即焚），并根据其输出的内容连接和访问该 MCP 接口。"
+        );
+        eprintln!();
+    }
+    eprintln!("========================================================================");
+
     let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let _raw_guard = if !opts.readonly {
+        RawTerminalGuard::enter_stdin_raw()
+    } else {
+        None
+    };
+
     let pty = PtyEngine::spawn(
         &opts.shell,
         Some(&opts.cwd),
@@ -438,36 +511,9 @@ fn run_share_cmd(args: &[String]) -> Result<(), String> {
         Arc::clone(&shutdown_flag),
     )?;
 
-    let exit_hint = if opts.interactive {
-        "Interactive Co-op Mode (press Ctrl-] to disconnect & revoke link)"
-    } else {
-        "Watch Mode (press Ctrl-C to disconnect & revoke link immediately)"
-    };
-
-    eprintln!("================================================================");
-    eprintln!(" ttymcp session online!");
-    eprintln!(" MCP URL (Streamable HTTP) : {mcp_url}");
-    eprintln!(" MCP Legacy SSE URL        : {sse_url}");
-    eprintln!(
-        " TTL Remaining             : ~{}s (idle timeout: {}s)",
-        (expires_at - unix_now_sec()).max(0),
-        idle_timeout_sec
-    );
-    if let Some(ref rec) = recorder {
-        eprintln!(" Local Recording (.cast)   : {}", rec.path().display());
+    if _raw_guard.is_some() {
+        spawn_interactive_stdin_forwarder(Arc::clone(&pty), Arc::clone(&shutdown_flag));
     }
-    eprintln!(" Mode                      : {exit_hint}");
-    eprintln!("================================================================");
-
-    let _raw_guard = if opts.interactive {
-        let g = RawTerminalGuard::enter_stdin_raw();
-        if g.is_some() {
-            spawn_interactive_stdin_forwarder(Arc::clone(&pty), Arc::clone(&shutdown_flag));
-        }
-        g
-    } else {
-        None
-    };
 
     let res_map: Arc<HashMap<String, LocalResource>> = Arc::new(
         opts.resources
@@ -538,13 +584,14 @@ fn run_share_cmd(args: &[String]) -> Result<(), String> {
                         rows: cur_rows,
                         ttl_sec: opts.ttl_sec,
                         idle_timeout_sec: opts.idle_timeout_sec,
+                        access_token: opts.access_token.clone(),
                         note: opts.note.clone(),
                         resources: res_decls.clone(),
                         resume_short_id: Some(short_id.clone()),
                         resume_secret: Some(resume_secret.clone()),
                     };
                     if let Ok((new_ws, HubMsg::Registered { resumed: true, .. })) =
-                        connect_and_register(&ws_url, &opts.token, &resume_msg)
+                        connect_and_register(&ws_url, opts.token.as_deref(), &resume_msg)
                     {
                         ws = new_ws;
                         reconnected = true;
@@ -838,7 +885,7 @@ fn detect_terminal_size() -> (u16, u16) {
     unsafe {
         let mut ws: libc::winsize = std::mem::zeroed();
         for &fd in &[libc::STDOUT_FILENO, libc::STDIN_FILENO, libc::STDERR_FILENO] {
-            if libc::isatty(fd) == 1 && libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) == 0 {
+            if libc::isatty(fd) == 1 && libc::ioctl(fd, libc::TIOCGWINSZ as _, &mut ws) == 0 {
                 let cols = if ws.ws_col > 0 { ws.ws_col } else { 120 };
                 let rows = if ws.ws_row > 0 { ws.ws_row } else { 36 };
                 return (cols, rows);

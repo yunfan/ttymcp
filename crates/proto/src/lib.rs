@@ -17,6 +17,8 @@ pub struct ResourceDecl {
     pub size_bytes: Option<u64>,
 }
 
+pub const MECHANISM_INTRO: &str = "通过 ttymcp 临时共享的实时有状态本地终端 MCP 接口（免逐条审批、本地双向可输入且全程录像），请凭 MCP 入口与 Bearer 访问 Token 接入操作。";
+
 /// Messages sent from the local `ttymcp` client to `ttymcp-hub` over WebSocket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -33,6 +35,8 @@ pub enum ClientMsg {
         ttl_sec: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idle_timeout_sec: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access_token: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
         #[serde(default)]
@@ -59,6 +63,12 @@ pub enum HubMsg {
         short_id: String,
         mcp_url: String,
         sse_url: String,
+        #[serde(default)]
+        access_token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        once_url: Option<String>,
+        #[serde(default)]
+        intro: String,
         expires_at: i64,
         idle_timeout_sec: u64,
         resume_secret: String,
@@ -428,6 +438,35 @@ pub fn parse_duration_sec(raw: &str) -> Result<u64, String> {
         .map_err(|_| format!("invalid duration: '{raw}'"))?;
     val.checked_mul(mult)
         .ok_or_else(|| format!("duration overflow: '{raw}'"))
+}
+
+pub fn format_duration_human(sec: u64) -> String {
+    if sec == 0 {
+        return "0".into();
+    }
+    if sec.is_multiple_of(86400) {
+        return format!("{}d", sec / 86400);
+    }
+    if sec.is_multiple_of(3600) {
+        return format!("{}h", sec / 3600);
+    }
+    if sec.is_multiple_of(60) {
+        return format!("{}m", sec / 60);
+    }
+    if sec >= 3600 {
+        let h = sec / 3600;
+        let m = (sec % 3600) / 60;
+        let s = sec % 60;
+        return if s == 0 {
+            format!("{h}h{m}m")
+        } else {
+            format!("{h}h{m}m{s}s")
+        };
+    }
+    if sec >= 60 {
+        return format!("{}m{}s", sec / 60, sec % 60);
+    }
+    format!("{sec}s")
 }
 
 #[cfg(test)]

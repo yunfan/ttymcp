@@ -7,7 +7,7 @@ use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
-use ttymcp_proto::parse_duration_sec;
+use ttymcp_proto::{format_duration_human, parse_duration_sec};
 
 const ADMIN_HTML: &str = include_str!("admin.html");
 const COOKIE_NAME: &str = "ttymcp_admin";
@@ -23,6 +23,20 @@ pub struct OverviewQuery {
     pub offset: Option<usize>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateSettingsReq {
+    #[serde(default)]
+    pub allow_anonymous: Option<bool>,
+    #[serde(default)]
+    pub kick_anonymous: bool,
+    #[serde(default)]
+    pub default_ttl: Option<String>,
+    #[serde(default)]
+    pub max_ttl: Option<String>,
+    #[serde(default)]
+    pub max_idle: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateTokenReq {
     pub name: String,
@@ -30,6 +44,14 @@ pub struct CreateTokenReq {
     pub ttl: Option<String>,
     #[serde(default)]
     pub max_session_ttl: Option<String>,
+    #[serde(default)]
+    pub custom_prefix: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateTokenPrefixReq {
+    #[serde(default)]
+    pub custom_prefix: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -94,19 +116,14 @@ pub async fn admin_overview_handler(
 
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0);
-    let public_base = state.resolve_public_base(&headers);
-    let ws_base = if let Some(rest) = public_base.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = public_base.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        format!("ws://{public_base}")
-    };
+    let (public_base, ws_url) = state.resolve_urls(&headers);
 
     let active = match state.db.list_active_sessions() {
         Ok(v) => v,
         Err(e) => return server_err(e),
     };
+    let anon_active = active.iter().filter(|s| s.token_id == 0).count();
+
     let (history, history_total) = match state.db.list_history_sessions(limit, offset) {
         Ok(v) => v,
         Err(e) => return server_err(e),
@@ -116,17 +133,91 @@ pub async fn admin_overview_handler(
         Err(e) => return server_err(e),
     };
 
+    let def_ttl = state.default_ttl_sec();
+    let max_ttl = state.max_ttl_sec();
+    let max_idle = state.max_idle_sec();
+
     Json(json!({
         "now": unix_now(),
         "public_base": public_base,
-        "ws_url": format!("{ws_base}/ws"),
-        "default_ttl_sec": state.config.default_ttl_sec,
-        "max_ttl_sec": state.config.max_ttl_sec,
-        "default_idle_sec": state.config.default_idle_sec,
+        "ws_url": ws_url,
+        "allow_anonymous": state.is_anonymous_allowed(),
+        "anonymous_active_sessions": anon_active,
+        "default_ttl_sec": def_ttl,
+        "max_ttl_sec": max_ttl,
+        "max_idle_sec": max_idle,
+        "default_ttl_human": format_duration_human(def_ttl),
+        "max_ttl_human": format_duration_human(max_ttl),
+        "max_idle_human": if max_idle == 0 { "0".into() } else { format_duration_human(max_idle) },
         "active_sessions": active,
         "history_sessions": history,
         "history_total": history_total,
         "tokens": tokens,
+    }))
+    .into_response()
+}
+
+pub async fn admin_update_settings_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateSettingsReq>,
+) -> Response {
+    if !check_auth(&state, &headers) {
+        return unauthorized();
+    }
+
+    let mut kicked = 0usize;
+    if let Some(allow_anon) = req.allow_anonymous {
+        if let Err(e) = state.set_anonymous_allowed(allow_anon) {
+            return server_err(e);
+        }
+        if !allow_anon && req.kick_anonymous {
+            kicked = state.terminate_sessions_by_token(0, "anonymous_disabled");
+        }
+    }
+
+    if req.default_ttl.is_some() || req.max_ttl.is_some() || req.max_idle.is_some() {
+        let next_def = match req.default_ttl.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => match parse_duration_sec(s) {
+                Ok(v) => v,
+                Err(e) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("默认超时格式错误: {e}") }))).into_response();
+                }
+            },
+            None => state.default_ttl_sec(),
+        };
+        let next_max = match req.max_ttl.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => match parse_duration_sec(s) {
+                Ok(v) => v,
+                Err(e) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("最大超时格式错误: {e}") }))).into_response();
+                }
+            },
+            None => state.max_ttl_sec(),
+        };
+        let next_idle = match req.max_idle.as_deref().map(str::trim) {
+            Some("" | "0" | "never" | "none") => 0,
+            Some(s) => match parse_duration_sec(s) {
+                Ok(v) => v,
+                Err(e) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("空闲超时格式错误: {e}") }))).into_response();
+                }
+            },
+            None => state.max_idle_sec(),
+        };
+
+        if let Err(e) = state.update_timeout_limits(next_def, next_max, next_idle) {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+        }
+    }
+
+    Json(json!({
+        "ok": true,
+        "allow_anonymous": state.is_anonymous_allowed(),
+        "default_ttl_sec": state.default_ttl_sec(),
+        "max_ttl_sec": state.max_ttl_sec(),
+        "max_idle_sec": state.max_idle_sec(),
+        "kicked_sessions": kicked,
     }))
     .into_response()
 }
@@ -165,13 +256,38 @@ pub async fn admin_create_token_handler(
         }
     };
 
-    match state
-        .db
-        .create_token(&req.name, ttl_sec, max_ttl_sec, unix_now())
-    {
+    match state.db.create_token(
+        &req.name,
+        ttl_sec,
+        max_ttl_sec,
+        req.custom_prefix.as_deref(),
+        unix_now(),
+    ) {
         Ok((view, raw_token)) => Json(json!({
             "token_info": view,
             "raw_token": raw_token,
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+pub async fn admin_update_token_prefix_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(token_id): Path<i64>,
+    Json(req): Json<UpdateTokenPrefixReq>,
+) -> Response {
+    if !check_auth(&state, &headers) {
+        return unauthorized();
+    }
+    match state
+        .db
+        .update_token_prefix(token_id, req.custom_prefix.as_deref())
+    {
+        Ok(norm) => Json(json!({
+            "ok": true,
+            "custom_prefix": norm,
         }))
         .into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -207,7 +323,10 @@ pub async fn admin_revoke_token_handler(
 }
 
 fn parse_optional_dur(opt: Option<&str>) -> Result<Option<u64>, String> {
-    let Some(s) = opt.map(str::trim).filter(|s| !s.is_empty() && *s != "0" && *s != "never") else {
+    let Some(s) = opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0" && *s != "never")
+    else {
         return Ok(None);
     };
     parse_duration_sec(s).map(Some)

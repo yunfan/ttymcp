@@ -9,6 +9,7 @@ pub struct VerifiedToken {
     pub id: i64,
     pub name: String,
     pub max_ttl_sec: Option<u64>,
+    pub custom_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -16,6 +17,7 @@ pub struct TokenView {
     pub id: i64,
     pub name: String,
     pub token_prefix: String,
+    pub custom_prefix: Option<String>,
     pub created_at: i64,
     pub expires_at: Option<i64>,
     pub revoked_at: Option<i64>,
@@ -27,6 +29,7 @@ pub struct TokenView {
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionRecord {
     pub short_id: String,
+    pub path_prefix: Option<String>,
     pub token_id: i64,
     pub token_name: String,
     pub client_ip: String,
@@ -52,6 +55,7 @@ pub struct SessionRecord {
 
 pub struct NewSessionRow<'a> {
     pub short_id: &'a str,
+    pub path_prefix: Option<&'a str>,
     pub token_id: i64,
     pub token_name: &'a str,
     pub client_ip: &'a str,
@@ -69,6 +73,29 @@ pub struct NewSessionRow<'a> {
     pub idle_timeout_sec: u64,
 }
 
+pub fn normalize_custom_prefix(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let cleaned = s.trim().trim_matches('/').trim();
+    if cleaned.is_empty() {
+        return Ok(None);
+    }
+    if cleaned.len() > 32 {
+        return Err("定制前缀长度不能超过 32 个字符".into());
+    }
+    if !cleaned
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("定制前缀仅允许字母、数字、连字符(-)与下划线(_)".into());
+    }
+    if cleaned.eq_ignore_ascii_case("sse") || cleaned.eq_ignore_ascii_case("message") {
+        return Err("定制前缀不能使用保留路径词 'sse' 或 'message'".into());
+    }
+    Ok(Some(cleaned.to_string()))
+}
+
 pub struct Db {
     conn: Mutex<Connection>,
 }
@@ -83,6 +110,11 @@ impl Db {
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
 
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS tokens (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -92,11 +124,13 @@ impl Db {
                 expires_at INTEGER,
                 revoked_at INTEGER,
                 last_used_at INTEGER,
-                max_ttl_sec INTEGER
+                max_ttl_sec INTEGER,
+                custom_prefix TEXT
             );
 
             CREATE TABLE IF NOT EXISTS sessions (
                 short_id TEXT PRIMARY KEY,
+                path_prefix TEXT,
                 token_id INTEGER NOT NULL,
                 token_name TEXT NOT NULL,
                 client_ip TEXT NOT NULL,
@@ -128,6 +162,10 @@ impl Db {
         )
         .map_err(|e| format!("init schema: {e}"))?;
 
+        // Smooth idempotent migration for pre-existing production SQLite databases.
+        ensure_column(&conn, "tokens", "custom_prefix", "TEXT")?;
+        ensure_column(&conn, "sessions", "path_prefix", "TEXT")?;
+
         // Startup self-healing: sweep any stale 'active'/'grace' sessions left over from a previous run.
         conn.execute(
             "UPDATE sessions
@@ -140,6 +178,55 @@ impl Db {
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    pub fn get_bool_setting(&self, key: &str) -> Result<Option<bool>, String> {
+        let conn = self.conn.lock().unwrap();
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("read setting '{key}': {e}"))?;
+        Ok(val.map(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on")))
+    }
+
+    pub fn set_bool_setting(&self, key: &str, val: bool) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        let s = if val { "1" } else { "0" };
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, s],
+        )
+        .map_err(|e| format!("save setting '{key}': {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_u64_setting(&self, key: &str) -> Result<Option<u64>, String> {
+        let conn = self.conn.lock().unwrap();
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("read setting '{key}': {e}"))?;
+        Ok(val.and_then(|v| v.trim().parse::<u64>().ok()))
+    }
+
+    pub fn set_u64_setting(&self, key: &str, val: u64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, val.to_string()],
+        )
+        .map_err(|e| format!("save setting '{key}': {e}"))?;
+        Ok(())
     }
 
     pub fn ensure_bootstrap_token(&self, raw_token: &str, now: i64) -> Result<(), String> {
@@ -164,12 +251,14 @@ impl Db {
         name: &str,
         ttl_sec: Option<u64>,
         max_ttl_sec: Option<u64>,
+        custom_prefix: Option<&str>,
         now: i64,
     ) -> Result<(TokenView, String), String> {
         let clean_name = name.trim();
         if clean_name.is_empty() {
             return Err("token name cannot be empty".into());
         }
+        let norm_prefix = normalize_custom_prefix(custom_prefix)?;
         let raw = format!("tk_{}", random_base62(32));
         let prefix = format!("{}...", &raw[..10]);
         let hash = sha256_hex(&raw);
@@ -178,9 +267,17 @@ impl Db {
 
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO tokens (name, token_prefix, token_hash, created_at, expires_at, max_ttl_sec)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![clean_name, prefix, hash, now, expires_at, max_ttl_i64],
+            "INSERT INTO tokens (name, token_prefix, token_hash, created_at, expires_at, max_ttl_sec, custom_prefix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                clean_name,
+                prefix,
+                hash,
+                now,
+                expires_at,
+                max_ttl_i64,
+                norm_prefix
+            ],
         )
         .map_err(|e| format!("create token: {e}"))?;
         let id = conn.last_insert_rowid();
@@ -190,6 +287,7 @@ impl Db {
                 id,
                 name: clean_name.to_string(),
                 token_prefix: prefix,
+                custom_prefix: norm_prefix,
                 created_at: now,
                 expires_at,
                 revoked_at: None,
@@ -201,6 +299,25 @@ impl Db {
         ))
     }
 
+    pub fn update_token_prefix(
+        &self,
+        token_id: i64,
+        custom_prefix: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let norm = normalize_custom_prefix(custom_prefix)?;
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                "UPDATE tokens SET custom_prefix = ?1 WHERE id = ?2",
+                params![norm, token_id],
+            )
+            .map_err(|e| format!("update token prefix: {e}"))?;
+        if n == 0 {
+            return Err("token not found".into());
+        }
+        Ok(norm)
+    }
+
     pub fn verify_client_token(&self, raw_token: &str, now: i64) -> Result<VerifiedToken, String> {
         let trimmed = raw_token.trim();
         if trimmed.is_empty() {
@@ -208,17 +325,34 @@ impl Db {
         }
         let hash = sha256_hex(trimmed);
         let conn = self.conn.lock().unwrap();
-        let row: Option<(i64, String, Option<i64>, Option<i64>, Option<i64>)> = conn
+        type TokenLookupRow = (
+            i64,
+            String,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+        );
+        let row: Option<TokenLookupRow> = conn
             .query_row(
-                "SELECT id, name, expires_at, revoked_at, max_ttl_sec
+                "SELECT id, name, expires_at, revoked_at, max_ttl_sec, custom_prefix
                  FROM tokens WHERE token_hash = ?1",
                 params![hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()
             .map_err(|e| format!("db error: {e}"))?;
 
-        let Some((id, name, expires_at, revoked_at, max_ttl_sec)) = row else {
+        let Some((id, name, expires_at, revoked_at, max_ttl_sec, custom_prefix)) = row else {
             return Err("invalid client token".into());
         };
         if revoked_at.is_some() {
@@ -239,6 +373,7 @@ impl Db {
             id,
             name,
             max_ttl_sec: max_ttl_sec.filter(|&v| v > 0).map(|v| v as u64),
+            custom_prefix: custom_prefix.filter(|s| !s.is_empty()),
         })
     }
 
@@ -260,7 +395,8 @@ impl Db {
                 "SELECT t.id, t.name, t.token_prefix, t.created_at, t.expires_at,
                         t.revoked_at, t.last_used_at, t.max_ttl_sec,
                         (SELECT COUNT(*) FROM sessions s
-                         WHERE s.token_id = t.id AND s.status IN ('active', 'grace'))
+                         WHERE s.token_id = t.id AND s.status IN ('active', 'grace')),
+                        t.custom_prefix
                  FROM tokens t
                  ORDER BY t.id DESC",
             )
@@ -268,10 +404,12 @@ impl Db {
         let rows = stmt
             .query_map([], |r| {
                 let max_ttl: Option<i64> = r.get(7)?;
+                let cp: Option<String> = r.get(9)?;
                 Ok(TokenView {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     token_prefix: r.get(2)?,
+                    custom_prefix: cp.filter(|s| !s.is_empty()),
                     created_at: r.get(3)?,
                     expires_at: r.get(4)?,
                     revoked_at: r.get(5)?,
@@ -295,12 +433,13 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO sessions (
-                short_id, token_id, token_name, client_ip, hostname, username,
+                short_id, path_prefix, token_id, token_name, client_ip, hostname, username,
                 os, shell, cwd, cols, rows, note, resources_json,
                 created_at, expires_at, idle_timeout_sec, last_active_at, status
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?14, 'active')",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?15, 'active')",
             params![
                 row.short_id,
+                row.path_prefix,
                 row.token_id,
                 row.token_name,
                 row.client_ip,
@@ -370,7 +509,7 @@ impl Db {
     pub fn get_session(&self, short_id: &str) -> Result<Option<SessionRecord>, String> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT short_id, token_id, token_name, client_ip, hostname, username,
+            "SELECT short_id, path_prefix, token_id, token_name, client_ip, hostname, username,
                     os, shell, cwd, cols, rows, note, resources_json,
                     created_at, expires_at, idle_timeout_sec, last_active_at,
                     ended_at, status, end_reason, mcp_calls, last_tool
@@ -386,7 +525,7 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT short_id, token_id, token_name, client_ip, hostname, username,
+                "SELECT short_id, path_prefix, token_id, token_name, client_ip, hostname, username,
                         os, shell, cwd, cols, rows, note, resources_json,
                         created_at, expires_at, idle_timeout_sec, last_active_at,
                         ended_at, status, end_reason, mcp_calls, last_tool
@@ -420,7 +559,7 @@ impl Db {
             .map_err(|e| format!("count history: {e}"))?;
         let mut stmt = conn
             .prepare(
-                "SELECT short_id, token_id, token_name, client_ip, hostname, username,
+                "SELECT short_id, path_prefix, token_id, token_name, client_ip, hostname, username,
                         os, shell, cwd, cols, rows, note, resources_json,
                         created_at, expires_at, idle_timeout_sec, last_active_at,
                         ended_at, status, end_reason, mcp_calls, last_tool
@@ -441,34 +580,56 @@ impl Db {
     }
 }
 
+fn ensure_column(conn: &Connection, table: &str, col: &str, col_def: &str) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("inspect table '{table}': {e}"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| format!("query table_info '{table}': {e}"))?;
+    for c in cols.flatten() {
+        if c.eq_ignore_ascii_case(col) {
+            return Ok(());
+        }
+    }
+    conn.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}"),
+        [],
+    )
+    .map_err(|e| format!("migrate '{table}.{col}': {e}"))?;
+    Ok(())
+}
+
 fn map_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
-    let res_json: String = r.get(12)?;
+    let res_json: String = r.get(13)?;
     let resources: Vec<ResourceDecl> = serde_json::from_str(&res_json).unwrap_or_default();
-    let cols_i64: i64 = r.get(9)?;
-    let rows_i64: i64 = r.get(10)?;
-    let idle_i64: i64 = r.get(15)?;
+    let cols_i64: i64 = r.get(10)?;
+    let rows_i64: i64 = r.get(11)?;
+    let idle_i64: i64 = r.get(16)?;
+    let pref: Option<String> = r.get(1)?;
     Ok(SessionRecord {
         short_id: r.get(0)?,
-        token_id: r.get(1)?,
-        token_name: r.get(2)?,
-        client_ip: r.get(3)?,
-        hostname: r.get(4)?,
-        username: r.get(5)?,
-        os: r.get(6)?,
-        shell: r.get(7)?,
-        cwd: r.get(8)?,
+        path_prefix: pref.filter(|s| !s.is_empty()),
+        token_id: r.get(2)?,
+        token_name: r.get(3)?,
+        client_ip: r.get(4)?,
+        hostname: r.get(5)?,
+        username: r.get(6)?,
+        os: r.get(7)?,
+        shell: r.get(8)?,
+        cwd: r.get(9)?,
         cols: cols_i64.clamp(1, 1000) as u16,
         rows: rows_i64.clamp(1, 1000) as u16,
-        note: r.get(11)?,
+        note: r.get(12)?,
         resources,
-        created_at: r.get(13)?,
-        expires_at: r.get(14)?,
+        created_at: r.get(14)?,
+        expires_at: r.get(15)?,
         idle_timeout_sec: idle_i64.max(0) as u64,
-        last_active_at: r.get(16)?,
-        ended_at: r.get(17)?,
-        status: r.get(18)?,
-        end_reason: r.get(19)?,
-        mcp_calls: r.get(20)?,
-        last_tool: r.get(21)?,
+        last_active_at: r.get(17)?,
+        ended_at: r.get(18)?,
+        status: r.get(19)?,
+        end_reason: r.get(20)?,
+        mcp_calls: r.get(21)?,
+        last_tool: r.get(22)?,
     })
 }

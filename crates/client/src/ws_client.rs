@@ -104,7 +104,7 @@ pub type WsConn = WebSocket<MaybeTlsStream<TcpStream>>;
 
 pub fn connect_and_register(
     url: &ParsedWsUrl,
-    client_token: &str,
+    client_token: Option<&str>,
     reg: &ClientMsg,
 ) -> Result<(WsConn, HubMsg), String> {
     let addrs: Vec<_> = (url.host.as_str(), url.port)
@@ -154,20 +154,48 @@ pub fn connect_and_register(
     let scheme = if url.tls { "wss" } else { "ws" };
     let full_uri = format!("{scheme}://{}{}", url.host_header, url.path_and_query);
     let key = tungstenite::handshake::client::generate_key();
-    let req = Request::builder()
+    let mut req_builder = Request::builder()
         .method("GET")
         .uri(&full_uri)
         .header("Host", &url.host_header)
         .header("Upgrade", "websocket")
         .header("Connection", "Upgrade")
         .header("Sec-WebSocket-Key", key)
-        .header("Sec-WebSocket-Version", "13")
-        .header("Authorization", format!("Bearer {}", client_token.trim()))
+        .header("Sec-WebSocket-Version", "13");
+    let clean_token = client_token.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(tok) = clean_token {
+        req_builder = req_builder.header("Authorization", format!("Bearer {tok}"));
+    }
+    let req = req_builder
         .body(())
         .map_err(|e| format!("build upgrade request: {e}"))?;
 
-    let (mut ws, _resp) =
-        tungstenite::client(req, stream).map_err(|e| format!("WebSocket upgrade failed: {e}"))?;
+    let (mut ws, _resp) = tungstenite::client(req, stream).map_err(|e| match e {
+        tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp)) => {
+            let status = resp.status();
+            let detail = resp
+                .body()
+                .as_deref()
+                .map(|b| String::from_utf8_lossy(b).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default();
+            if status.as_u16() == 401 && clean_token.is_none() {
+                format!(
+                    "Hub rejected anonymous connection (401): {}\nHint: pass --token <TOKEN> or set TTYMCP_TOKEN (or enable anonymous mode in /admin)",
+                    if detail.is_empty() {
+                        "token required"
+                    } else {
+                        &detail
+                    }
+                )
+            } else if !detail.is_empty() {
+                format!("WebSocket upgrade failed ({status}): {detail}")
+            } else {
+                format!("WebSocket upgrade failed ({status})")
+            }
+        }
+        other => format!("WebSocket upgrade failed: {other}"),
+    })?;
 
     // Send Register frame
     let reg_json = serde_json::to_string(reg).map_err(|e| format!("serialize register: {e}"))?;

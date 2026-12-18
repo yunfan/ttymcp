@@ -47,14 +47,17 @@
 | 凭证类型 | 用途 | 存储方式 | 失效方式 |
 | :--- | :--- | :--- | :--- |
 | **Admin Token** | 登录 `/admin` 后台及调用管理 API | 启动参数 `--admin-token` 或环境变量 `TTYMCP_ADMIN_TOKEN`（未配置时自动生成强随机串打印到 stderr） | 进程级配置 + HttpOnly Strict Cookie 会话过期 |
-| **Client Access Token** | 允许本地 `ttymcp` 连入 Hub 创建短链 | SQLite `tokens` 表（仅存 SHA-256 哈希与展示前缀 `tk_xxx`；支持启动参数 `--bootstrap-token` 初始化） | 1. 到达 `expires_at` 自动失效<br>2. Admin 后台手动吊销（可选同步踢掉该 Token 下的活动短链） |
+| **Client Opening Token / 匿名开启模式** | 控制谁允许连入 `/ws` 开启共享会话，并可选为特定用户绑定路径前缀 `/mcp/<前缀>/<short_id>` | SQLite `tokens` 表 + `settings` 表持久化 `allow_anonymous` 及全局超时上限（`default_ttl_sec`、`max_ttl_sec`、`max_idle_sec`） | 1. 管理员可在 `/admin` 动态切换「允许用户匿名开启接口」与「仅持开启 Token 用户可开启」，并动态设置超时上限<br>2. 用户开启时提交的 `--timeout`/`--idle-timeout` 超出后台上限时直接拒绝 |
+| **MCP Access Token（会话访问密码）** | **强制保护每个 `/mcp/...` 接口**，调用方必须携带 `Authorization: Bearer <access_token>`（或 `X-Access-Token` / `?token=`） | 会话创建时由 Hub 生成强随机 `at_...`（或客户端 `--password` 指定），仅驻留内存并以常量时间比对 | 随会话生命周期同步失效；未授权请求一律返回 `401 Unauthorized` |
+| **One-Time Link（一次性分享链接）** | `/once/<once_token>`，供访问方一次性获取 **MCP 入口 + 访问 Token + 机制一句话简介 + 即用配置** | 166-bit CSPRNG 一次性令牌，驻留内存 `once_index` | 1. **阅后即焚**：首次提取后原子销毁，再次访问返回 `410 Gone`<br>2. **防聊天预览误毁**：浏览器 `GET` 展示点击提取按钮（`POST` 原子销毁），`curl`/Agent 直接请求原子提取即焚<br>3. 会话结束时自动连带清理 |
 | **Short Link (`short_id`)** | 交给 Code Agent 的临时 MCP URL `/mcp/<short_id>` | 16 位 CSPRNG Base62（约 95 bit 熵，兼具短链可读性与不可枚举性），持久化于 SQLite `sessions` 表 | 1. **硬 TTL 到期**（`expires_at`，受客户端请求与 Hub `--max-ttl` 双重约束）<br>2. **空闲超时**（`idle_timeout_sec`，默认 30m 无 MCP 请求自动失效）<br>3. **本地主动退出**（本地 `Ctrl-C` 发送关闭帧，0ms 立即失效）<br>4. **WS 异常断连**（超出短暂重连宽限期默认 10s 未恢复即标记 `ws_dropped`）<br>5. **Admin 手动强制断开**（标记 `admin_revoked` 并主动踢断 WS）<br>6. **Hub 重启自愈**（启动时自动将残留 `active` 状态清理为 `hub_restarted`，杜绝僵尸活动链接） |
 
 ### 3.2 MCP Endpoint 协议设计（Tools + Context + Resources）
 
-- **传输层双兼容**：
-  - 主端点：`POST/GET/DELETE /mcp/<short_id>` —— 标准 **MCP Streamable HTTP**（`2025-03-26` / `2025-06-18` 规范），主流 Agent 直接填此 URL 即可。
-  - 兼容端点：`GET /mcp/<short_id>/sse` + `POST /mcp/<short_id>/message` —— 兼容旧版 **HTTP+SSE**（`2024-11-05` 规范），复用同一套 JSON-RPC 分发器。
+- **传输层双兼容与定制路径前缀**：
+  - 默认端点：`POST/GET/DELETE /mcp/<short_id>`（Streamable HTTP）及 `GET /mcp/<short_id>/sse` + `POST /mcp/<short_id>/message`（Legacy HTTP+SSE）。
+  - 定制前缀端点（当 Token 配置了 `custom_prefix` 时）：`POST/GET/DELETE /mcp/<prefix>/<short_id>` 及 `GET /mcp/<prefix>/<short_id>/sse` + `POST /mcp/<prefix>/<short_id>/message`。
+  - 严格前缀归属校验：带 `path_prefix` 创建的会话仅在匹配对应 `/mcp/<prefix>/<short_id>` 时放行，跨前缀或裸路径访问一律返回 `404`。
   - 已失效或不存在的 `short_id` 统一返回明确的 `410 Gone` / `404 Not Found` JSON-RPC 错误。
 
 - **上下文与资源暴露（满足“用 MCP 协议提供上下文和资源说明”）**：
@@ -77,10 +80,9 @@
 
 ### 3.3 本地端可观测、录制与回放（`ttymcp`）
 
-- **实时显示**：
-  - 连接成功后在终端顶部输出清晰状态框（MCP 短链 URL、过期时间、录像文件路径、退出快捷键提示）。
-  - PTY 所有输出实时写向本地 `stdout`；当 Agent 通过 `tty_send` 注入输入时，除了 PTY 自身的回显外，本地录制流额外打上 `"i"` 与 `"m"` 事件标记。
-  - **安全熔断**：默认 Watch 模式下本地按 `Ctrl-C` 捕获 `SIGINT`，立即主动通知 Hub 销毁短链、向子进程组发送 `SIGHUP` 回收进程防孤儿进程、刷盘 `.cast` 文件并提示回放命令；若开启 `-i` 本地协同输入模式，则进入 raw mode 并以 `Ctrl-]` 作为退出热键。
+- **实时显示与双向输入**：
+  - 连接成功后在进入 raw 模式与启动子 Shell 之前，于终端顶部清晰输出四要素（机制一句话简介、MCP 入口、访问 Token、一次性分享链接）、超时设置、录像路径、退出提示，以及**一段可直接复制给 Code Agent 的提示词**（引导 Agent 访问该一次性链接并根据返回内容接入 MCP）。
+  - **默认双向可交互输入**：本地键盘输入实时写入 PTY，用户可与 Agent 同步操作同一个 Shell（本地 `Ctrl-C` 正常发进 PTY 中断子命令；输入 `exit` / `Ctrl-D` 或按 `Ctrl-]` 立即切断隧道并销毁远端接口；可选 `--readonly` 仅观看）。
 - **录制与回放**：
   - 默认保存在 `~/.local/share/ttymcp/records/<timestamp>-<short_id>.cast`（可通过 `--record <path>` 或 `--no-record` 控制），文件权限设为 `0600` 保护隐私。
   - 标准 **asciicast v2** 格式：首行 JSON 元数据，后续行 `[elapsed_sec, "o"|"i"|"m", payload]`，每次写入后及时 flush，断电/崩溃不丢前序录像。
@@ -88,9 +90,10 @@
 
 ### 3.4 Hub 存储与 Admin 后台（`ttymcp-hub`）
 
-- **SQLite 表结构（开启 WAL 模式 + `busy_timeout`）**：
-  - `tokens`: `id, name, token_prefix, token_hash, created_at, expires_at, revoked_at, last_used_at, max_ttl_sec`
-  - `sessions`: `short_id, token_id, token_name, client_ip, hostname, username, os, shell, cwd, note, created_at, expires_at, last_active_at, ended_at, status, end_reason, mcp_calls, bytes_in, bytes_out`
+- **SQLite 表结构（开启 WAL 模式 + `busy_timeout` + 幂等字段自动迁移）**：
+  - `settings`: `key, value`（持久化 `allow_anonymous` 等运行时管理开关）
+  - `tokens`: `id, name, token_prefix, token_hash, created_at, expires_at, revoked_at, last_used_at, max_ttl_sec, custom_prefix`
+  - `sessions`: `short_id, path_prefix, token_id, token_name, client_ip, hostname, username, os, shell, cwd, note, created_at, expires_at, last_active_at, ended_at, status, end_reason, mcp_calls, last_tool`
 - **Admin 后台 (`/admin`)**：
   - 支持 Token 登录页（校验通过写入 `HttpOnly; SameSite=Strict` Cookie）。
   - 三个核心视图一屏清晰呈现（自动定时刷新 + 手动刷新）：
@@ -100,6 +103,10 @@
 - **反代友好设计（Caddy / Nginx）**：
   - CLI/Env 配置：`--listen 127.0.0.1:8787`、`--public-url https://tty.example.com`、`--db ./ttymcp-hub.db`、`--admin-token ...`。
   - 20s 周期 WS Ping/Pong 心跳防止反代超时掐线；SSE 响应附带 `X-Accel-Buffering: no`。
+  - **路由容错、尾斜杠兼容与人类访问用法页**：
+    - 访问 `/`（及浏览器访问 `/mcp/`）时，自动按当前访问域名生成三步上手指南（Token 签发、`ttymcp` 本地共享与录像回放命令、Claude Code / Cursor 等 MCP 接入配置），浏览器端支持一键复制，`curl` 端输出简洁纯文本速查；对所有动态插值的 Host/URL 严格做 HTML 转义防 XSS。
+    - 浏览器直接点开 `/mcp/{short_id}`（`Accept: text/html` 且非 `text/event-stream`）时，展示该具体短链的在线/失效状态及已填好 `<short_id>` 的 Agent 接入命令，避免浏览器误挂起在 SSE 流上；标准 MCP 客户端不受任何影响。
+    - 提供 `/favicon.ico` (`204`)，并对 `/admin/`、`/ws/`、`/healthz/`、`/mcp/{short_id}/` 等统一兼容尾斜杠；Admin 前端按当前路径前缀计算 API 地址，同时兼容根域名与二级子路径反代。
   - 提供开箱即用的 Caddyfile 与 Nginx 反代配置示例写入 `README.md`。
 
 ---
@@ -109,4 +116,5 @@
 1. **阶段 1**：初始化 Cargo Workspace 与 `crates/proto`（协议帧、UTF-8 流解码、ANSI 过滤器 + 针对性单测）。
 2. **阶段 2**：实现 `crates/hub`（SQLite 存储层、Token/Session 生命周期管理、WS 路由与心跳、MCP Streamable HTTP + SSE 端点、内嵌 `/admin` 后台 + 核心接口定向验证）。
 3. **阶段 3**：实现 `crates/client`（`libc::forkpty` 终端管理、环形缓冲、WS 客户端、`.cast` 录制器、`records`/`replay` 回放器、进程组清理 + 编译体积检查）。
-4. **阶段 4**：端到端闭环定向联调（启动 Hub -> 创建 Token -> 启动本地 `ttymcp` 挂载上下文与资源 -> 模拟 Code Agent 走 MCP 协议完成 `initialize` / `resources/read` / `tools/call(tty_send, tty_read)` -> 验证 Admin 活动/失效状态切换 -> 验证本地 `.cast` 录制与 `replay` 回放）并完善 `README.md`（含 Caddy/Nginx 配置样例）。
+4. **阶段 4**：端到端闭环定向联调与 `README.md` 编写。
+5. **阶段 5**：双远端发布流水线（`cnb` 日常主线 + `github` `git@github.com:yunfan/ttymcp.git` 基于 `.github/workflows/release.yml` 在 `v*` Tag 触发免费 Runner 构建 Linux `x86_64`/`arm64` 与 macOS `arm64`/`x86_64` Release 二进制压缩包及 `SHA256SUMS.txt`）。

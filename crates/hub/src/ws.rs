@@ -8,11 +8,11 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use ttymcp_proto::{ClientMsg, HubMsg};
+use ttymcp_proto::{ClientMsg, HubMsg, MECHANISM_INTRO, format_duration_human};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct WsQuery {
@@ -26,15 +26,32 @@ pub async fn ws_handler(
     Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let raw_token = extract_bearer(&headers).or(query.token.as_deref());
-    let Some(raw_token) = raw_token else {
-        return (StatusCode::UNAUTHORIZED, "missing Authorization Bearer token").into_response();
-    };
+    let raw_token = extract_bearer(&headers)
+        .or(query.token.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let now = unix_now();
-    let verified = match state.db.verify_client_token(raw_token, now) {
-        Ok(v) => v,
-        Err(msg) => return (StatusCode::UNAUTHORIZED, msg).into_response(),
+    let verified = match raw_token {
+        Some(tok) => match state.db.verify_client_token(tok, now) {
+            Ok(v) => v,
+            Err(msg) => return (StatusCode::UNAUTHORIZED, msg).into_response(),
+        },
+        None => {
+            if !state.is_anonymous_allowed() {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    "anonymous opening is disabled; opening token required (--token or TTYMCP_TOKEN)",
+                )
+                    .into_response();
+            }
+            VerifiedToken {
+                id: 0,
+                name: "anonymous".into(),
+                max_ttl_sec: None,
+                custom_prefix: None,
+            }
+        }
     };
 
     let client_ip = extract_client_ip(&headers, peer_addr);
@@ -103,6 +120,7 @@ async fn handle_socket(
         rows,
         ttl_sec,
         idle_timeout_sec,
+        access_token: req_access_token,
         note,
         resources,
         resume_short_id,
@@ -140,27 +158,130 @@ async fn handle_socket(
         state.db.update_session_dims(&existing.short_id, cols, rows);
         (existing, seq, true)
     } else {
-        // Mint a new 16-char Base62 short_id
+        // Strictly enforce admin-configured timeout limits (rejecting any request that exceeds them!)
+        let global_max_ttl = state.max_ttl_sec();
+        let max_allowed_ttl = match verified.max_ttl_sec {
+            Some(tok_max) => global_max_ttl.min(tok_max),
+            None => global_max_ttl,
+        }
+        .max(30);
+
+        let effective_ttl = match ttl_sec {
+            Some(req_ttl) => {
+                if req_ttl < 30 {
+                    let _ = send_hub_msg(
+                        &mut socket,
+                        &HubMsg::Error {
+                            code: "invalid_timeout".into(),
+                            message: "超时时间不能小于 30s".into(),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                if req_ttl > max_allowed_ttl {
+                    let _ = send_hub_msg(
+                        &mut socket,
+                        &HubMsg::Error {
+                            code: "timeout_exceeded".into(),
+                            message: format!(
+                                "提交的超时时间 ({}) 超过管理后台限制 ({})",
+                                format_duration_human(req_ttl),
+                                format_duration_human(max_allowed_ttl)
+                            ),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                req_ttl
+            }
+            None => state.default_ttl_sec().min(max_allowed_ttl).max(30),
+        };
+
+        let max_allowed_idle = state.max_idle_sec();
+        let effective_idle = match idle_timeout_sec {
+            Some(req_idle) => {
+                if max_allowed_idle > 0 && (req_idle == 0 || req_idle > max_allowed_idle) {
+                    let req_desc = if req_idle == 0 {
+                        "不限(0)".into()
+                    } else {
+                        format_duration_human(req_idle)
+                    };
+                    let _ = send_hub_msg(
+                        &mut socket,
+                        &HubMsg::Error {
+                            code: "idle_timeout_exceeded".into(),
+                            message: format!(
+                                "提交的空闲超时 ({}) 超过管理后台限制 ({})",
+                                req_desc,
+                                format_duration_human(max_allowed_idle)
+                            ),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                if req_idle > 0 && req_idle < 30 {
+                    let _ = send_hub_msg(
+                        &mut socket,
+                        &HubMsg::Error {
+                            code: "invalid_idle_timeout".into(),
+                            message: "空闲超时时间不能小于 30s".into(),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                if req_idle == 0 {
+                    0
+                } else {
+                    req_idle.min(effective_ttl)
+                }
+            }
+            None => {
+                if max_allowed_idle == 0 {
+                    0
+                } else {
+                    max_allowed_idle.min(effective_ttl)
+                }
+            }
+        };
+
+        let mcp_access_token = match req_access_token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(custom) => {
+                if custom.len() < 6 || custom.len() > 128 {
+                    let _ = send_hub_msg(
+                        &mut socket,
+                        &HubMsg::Error {
+                            code: "invalid_access_token".into(),
+                            message: "自定义访问密码长度需在 6~128 字符之间".into(),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                custom
+            }
+            None => format!("at_{}", random_base62(24)),
+        };
+
+        // Mint a new 16-char Base62 short_id and 28-char burn-after-reading once_token
         let mut short_id = random_base62(16);
         while state.get_live(&short_id).is_some() {
             short_id = random_base62(16);
         }
+        let once_token = random_base62(28);
         let secret = random_base62(32);
-
-        let mut max_allowed_ttl = state.config.max_ttl_sec;
-        if let Some(tok_max) = verified.max_ttl_sec {
-            max_allowed_ttl = max_allowed_ttl.min(tok_max);
-        }
-        let effective_ttl = ttl_sec
-            .unwrap_or(state.config.default_ttl_sec)
-            .clamp(30, max_allowed_ttl.max(30));
         let expires_at = now + effective_ttl as i64;
-        let effective_idle = idle_timeout_sec
-            .unwrap_or(state.config.default_idle_sec)
-            .min(effective_ttl);
+        let path_prefix = verified.custom_prefix.clone();
 
         if let Err(e) = state.db.insert_session(&NewSessionRow {
             short_id: &short_id,
+            path_prefix: path_prefix.as_deref(),
             token_id: verified.id,
             token_name: &verified.name,
             client_ip: &client_ip,
@@ -190,7 +311,11 @@ async fn handle_socket(
 
         let live = Arc::new(LiveSession {
             short_id: short_id.clone(),
+            path_prefix,
             token_id: verified.id,
+            access_token: mcp_access_token,
+            once_token: once_token.clone(),
+            once_consumed: AtomicBool::new(false),
             resume_secret: secret,
             hostname,
             username,
@@ -215,12 +340,19 @@ async fn handle_socket(
             .sessions
             .write()
             .unwrap()
-            .insert(short_id, Arc::clone(&live));
+            .insert(short_id.clone(), Arc::clone(&live));
+        state.register_once_token(once_token, short_id);
         (live, 1u64, false)
     };
 
-    let mcp_url = format!("{public_base}/mcp/{}", session.short_id);
-    let sse_url = format!("{public_base}/mcp/{}/sse", session.short_id);
+    let mcp_path = session.mcp_path();
+    let mcp_url = format!("{public_base}{mcp_path}");
+    let sse_url = format!("{public_base}{mcp_path}/sse");
+    let once_url = if !session.once_consumed.load(Ordering::Relaxed) {
+        Some(format!("{public_base}/once/{}", session.once_token))
+    } else {
+        None
+    };
 
     if send_hub_msg(
         &mut socket,
@@ -228,6 +360,9 @@ async fn handle_socket(
             short_id: session.short_id.clone(),
             mcp_url,
             sse_url,
+            access_token: session.access_token.clone(),
+            once_url,
+            intro: MECHANISM_INTRO.to_string(),
             expires_at: session.expires_at,
             idle_timeout_sec: session.idle_timeout_sec,
             resume_secret: session.resume_secret.clone(),
@@ -300,7 +435,6 @@ async fn handle_socket(
                         last_inbound = tokio::time::Instant::now();
                     }
                     Some(Ok(Message::Close(_))) => {
-                        // Clean WS close frame without explicit Close message -> treat as intentional close
                         permanent_close_reason = Some("client_closed".to_string());
                         break;
                     }
@@ -323,7 +457,6 @@ async fn handle_socket(
 }
 
 fn cleanup_ws_drop(state: &HubState, session: &Arc<LiveSession>, my_seq: u64) {
-    // Only mark disconnected if a newer resumed connection has not already replaced us.
     if session.conn_seq.load(Ordering::SeqCst) != my_seq {
         return;
     }

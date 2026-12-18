@@ -12,16 +12,34 @@
   - 主端点 `/mcp/<short_id>` 原生支持 **Streamable HTTP**，同时兼容 `/mcp/<short_id>/sse` 旧版客户端。
   - 自动在 MCP `initialize.instructions`、`resources`（`tty://context/info`、`tty://screen/recent`、`tty://files/<name>`）和 `prompts` 中提供目标主机环境、`--note` 上下文说明及 `--resource` 挂载的只读参考文档。
   - 提供真实有状态 PTY 工具：`tty_send`、`tty_read`、`tty_status`、`tty_resize`（保留 `cd`、环境变量、虚拟环境、SSH 会话及各类交互式 REPL）。
-- **免审批 + 本地可观测与紧急熔断**：
-  - 本地终端实时回显 Agent 操作；默认观看模式下按 **`Ctrl-C` 立即切断隧道并销毁远端短链**（也可加 `-i` 开启本地协同输入模式，按 `Ctrl-]` 退出）。
+- **免审批 + 本地双向协同可输入 + 全程录像**：
+  - **本地与 Agent 双向共用同一终端**：默认保持本地终端正常可输入（`Ctrl-C` 正常中断 Shell 内当前命令）；输入 `exit` 或随时按 **`Ctrl-]`** 即可结束共享并立即销毁远端 MCP 接口（可选 `--readonly` 开启只读观看模式）。
   - 自动录制为 `0600` 权限的 **asciicast v2 (`.cast`)** 文件，内置 `ttymcp records` 与 `ttymcp replay`（支持倍速、跳过空闲、`--cat` 直接查看）。
-- **Token 体系与多重失效控制**：
-  - Admin 后台可签发/吊销客户端接入 Token（支持有效期与单会话最大时长限制），实时查看**活动链接**与**历史过往链接**（含失效原因与调用计数），支持一键强制失效。
-  - 短链具备硬 TTL、空闲超时、本地退出即毁、断连超时清理与 Hub 重启残留自愈机制。
+- **匿名开启 + 强制访问密码 + 一次性阅后即焚链接 + 后台超时上限**：
+  - **开启与访问鉴权分离**：Admin 后台可切换「允许用户匿名开启接口」与「需开启 Token（支持定制路径前缀 `/mcp/<前缀>/<short_id>`）」；**无论是否匿名开启，所有 MCP 接口均强制要求独立的会话访问 Token（密码）鉴权**。
+  - **四要素输出与一次性链接**：本地开启成功后直接输出 **机制一句话简介、MCP 入口、访问 Token、以及一次性链接 `/once/<token>`**；访问方打开一次性链接提取凭据后立即销毁（防聊天软件预览误焚）。
+  - **超时上限管控**：Admin 后台可动态设置默认总超时、最大总超时上限与最大空闲超时上限（SQLite 持久化）；用户开启接口提交的 `--timeout` / `--idle-timeout` 不可超过后台上限。
 
 ---
 
-## 编译（含国内 Cargo 镜像配置）
+## 预编译二进制下载（GitHub Releases）
+
+可直接从 [GitHub Releases](https://github.com/yunfan/ttymcp/releases) 下载各平台预编译二进制包（含 `SHA256SUMS.txt` 校验）：
+
+- **本地客户端 `ttymcp`**：支持 `linux-x86_64`、`linux-arm64`、`darwin-arm64`（Apple Silicon）、`darwin-x86_64`（Intel Mac）
+- **服务端 `ttymcp-hub`**（附带 `deploy/` 配置模板）：支持 `linux-x86_64`、`linux-arm64`
+
+```bash
+# 示例：Linux x86_64 一键下载并安装本地客户端
+curl -fsSL https://github.com/yunfan/ttymcp/releases/latest/download/ttymcp-v0.1.0-linux-x86_64.tar.gz | tar -xz
+sudo install -m 0755 ttymcp /usr/local/bin/ttymcp
+```
+
+> **双仓库开发与发版约定**：日常开发主线使用国内高速 `cnb` 远端同步（`git push cnb main`）；需要发布二进制包时，将主线与 `v*` 版本标签推送至 `github`（`git push github main && git tag v0.1.0 && git push cnb v0.1.0 && git push github v0.1.0`），由 GitHub Actions 免费 Runner 自动编译并上传 Release 资产。
+
+---
+
+## 源码编译（含国内 Cargo 镜像配置）
 
 ### 1. 系统依赖
 
@@ -112,7 +130,7 @@ cargo build --release -p ttymcp       # 仅编译本地端 -> target/release/tty
    tty.example.com {
        encode zstd gzip
 
-       @mcp_sse path /mcp/*/sse
+       @mcp_sse path /mcp/*/sse /mcp/*/*/sse
        handle @mcp_sse {
            reverse_proxy 127.0.0.1:8787 {
                flush_interval -1
@@ -131,8 +149,10 @@ cargo build --release -p ttymcp       # 仅编译本地端 -> target/release/tty
    ```
    > **关于 Host / `TTYMCP_PUBLIC_URL`**：配合 Caddy 独立域名反代时，**无需**在 Hub 上配置 `--public-url`（或 `TTYMCP_PUBLIC_URL`），Hub 会自动根据 Caddy 注入的 `X-Forwarded-Proto` 与 `X-Forwarded-Host` / `Host` 拼出 `https://tty.example.com/mcp/<short_id>`。仅当挂在二级子路径下（如 Caddy `handle_path /ttymcp/*` 剥离了前缀）或多域名希望固定单一出口域名时，才需显式设置 `TTYMCP_PUBLIC_URL=https://example.com/ttymcp`。
 
-5. **签发接入 Token**：
-   浏览器访问 `https://tty.example.com/admin`，输入 `TTYMCP_ADMIN_TOKEN` 登录，点击 **签发接入 Token** 生成 `tk_...` 交给本地端使用。
+5. **配置鉴权模式或签发接入 Token**：
+   浏览器访问 `https://tty.example.com/admin`，输入 `TTYMCP_ADMIN_TOKEN` 登录：
+   - 可按需点击 **签发接入 Token** 生成 `tk_...`（可选填**定制前缀**如 `jyf`，使该用户生成的短链形如 `/mcp/jyf/<short_id>`，也可随时在列表中点“定制”修改前缀）；
+   - 或在顶部一键开启 **允许匿名免 Token 直签**，开启后本地客户端无需 `--token` 即可直接生成短链。
 
 ---
 
@@ -143,7 +163,7 @@ cargo build --release -p ttymcp       # 仅编译本地端 -> target/release/tty
    sudo install -m 0755 target/release/ttymcp /usr/local/bin/ttymcp
    ```
 
-2. **配置默认环境变量**（写入 `~/.bashrc` 或 `~/.zshrc`，之后日常无需每次敲地址和 Token）：
+2. **配置默认环境变量**（写入 `~/.bashrc` 或 `~/.zshrc`，之后日常无需每次敲地址和 Token；若服务端开启了匿名直签模式可不配 `TTYMCP_TOKEN`）：
    ```bash
    export TTYMCP_HUB="wss://tty.example.com/ws"
    export TTYMCP_TOKEN="tk_你的客户端接入Token"
@@ -151,11 +171,11 @@ cargo build --release -p ttymcp       # 仅编译本地端 -> target/release/tty
 
 3. **日常一键共享当前目录终端**：
    ```bash
-   # 进入需要协助的工程目录，直接运行：
-   ttymcp --ttl 1h --note "本地联调环境，已连内网测试库" --resource ./README.md
+   # 进入需要协助的工程目录，直接运行（--timeout 不可超过后台设置的上限）：
+   ttymcp --timeout 1h --note "本地联调环境，已连内网测试库" --resource ./README.md
    ```
-   - 终端顶部即刻输出 `https://tty.example.com/mcp/<short_id>`。
-   - 本地实时回显所有操作；任务完成或需紧急中断时按 **`Ctrl-C`** 立即断开并销毁该短链接（加 `-i` 可开启本地协同输入，按 `Ctrl-]` 退出）。
+   - 终端顶部即刻输出 **4 项信息**：**机制一句话简介**、**MCP 入口**、**访问 Token（密码）**、以及**一次性阅后即焚链接 `/once/<token>`**。
+   - **本地终端默认保持正常可输入**（与 Agent 实时共用同一 PTY）；结束共享时在 Shell 输入 `exit` 或按 **`Ctrl-]`** 即可立即断开并销毁远端接口。
    - 查看与回放历史记录（默认保存在 `~/.local/share/ttymcp/records/`）：
      ```bash
      ttymcp records
@@ -165,27 +185,16 @@ cargo build --release -p ttymcp       # 仅编译本地端 -> target/release/tty
 
 ---
 
-### 三、Code Agent 端接入（临时消费端）
+### 三、Code Agent 端接入（提示词 + 一次性短链接）
 
-拿到本地端打印出的临时短链 `https://tty.example.com/mcp/<short_id>` 后直接填入对应 Agent：
+本地运行 `ttymcp` 开启成功后，终端底部会直接生成一段**发给 Code Agent 的提示词**，直接复制粘贴给 Claude Code / Codex / Cursor 等 Agent 即可：
 
-- **Claude Code**：
-  ```bash
-  claude mcp add --transport http local-tty https://tty.example.com/mcp/<short_id>
-  # 用完后移除：
-  claude mcp remove local-tty
-  ```
-- **Cursor / Windsurf / 通用 Streamable HTTP MCP 配置**：
-  ```json
-  {
-    "mcpServers": {
-      "local-tty": {
-        "url": "https://tty.example.com/mcp/<short_id>"
-      }
-    }
-  }
-  ```
-- **仅支持旧版 SSE 的 Agent**：改用终端同时打印出的 `/mcp/<short_id>/sse` 地址即可。
+```text
+请访问一次性短链接 https://tty.example.com/once/<once_token> 获取本地共享终端的 MCP 接入信息（仅可读取一次，读取后即焚），并根据其输出的内容连接和访问该 MCP 接口。
+```
+
+- Agent 访问该一次性短链接后，将一步拿到 **MCP 入口**、**`Authorization: Bearer <访问Token>`**、目标终端上下文以及接入方式说明，随后该一次性短链接**立即销毁（再次访问返回 `410 Gone`）**；
+- 聊天软件（飞书/微信/Slack/Telegram 等）链接预览爬虫或 `HEAD` 请求不会触发销毁，确保只有真正的访问方或 Agent 首次读取时才消耗该链接。
 
 ---
 

@@ -7,8 +7,8 @@
 tty.example.com {
     encode zstd gzip
 
-    # MCP SSE 端点禁用压缩缓冲，确保流式事件实时下发
-    @mcp_sse path /mcp/*/sse
+    # MCP SSE 端点禁用压缩缓冲，确保流式事件实时下发（含定制前缀 /mcp/<prefix>/<id>/sse）
+    @mcp_sse path /mcp/*/sse /mcp/*/*/sse
     handle @mcp_sse {
         reverse_proxy 127.0.0.1:8787 {
             flush_interval -1

@@ -19,3 +19,15 @@
 - [x] 4.2 编写简洁清晰的 README.md（架构说明、快速上手、Caddy/Nginx 反代配置模板、MCP 接入配置示例）并整理仓库文件状态
 - [x] 5.1 补充 deploy/ 目录（ttymcp-hub.service、hub.env.example、Caddyfile.example）、完善 Hub SIGTERM 平滑退出排空连接并更新 README 用法
 - [x] 5.2 为 ttymcp-hub 增加 `-c` / `--env-file` 参数及工作目录 `./hub.env` 自动加载能力
+- [x] 5.3 修复线上反代访问 `/`、`/favicon.ico`、`/mcp/`、`/admin/` 返回空 404 的路由缺失与尾斜杠兼容问题，并做定向验证
+- [x] 5.4 按用户偏好增强人类访问体验：`/`（含 curl 与浏览器）、`/mcp/` 及浏览器直接点开 `/mcp/...` 时根据当前域名与匿名开关状态展示完整用法与一键复制配置
+- [x] 5.5 支持管理员在后台切换「仅允许持访问 Token 接入」与「允许匿名免 Token 直接签短链」（SQLite 持久化 + 本地 `ttymcp` 免 `--token` 支持）
+- [x] 5.6 支持为特定用户的访问 Token 定制路径前缀 `/mcp/<前缀>/<随机串>`（含创建时指定、存量 Token 修改前缀、前缀严格匹配校验与 Caddy SSE 规则更新），并对 5.4~5.6 做定向验证
+- [x] 6.1 为所有共享 MCP 接口增加强制访问密码（Access Token）校验（支持 Bearer Header / X-Access-Token / ?token=）及阅后即焚一次性交付链接 `/once/<token>`（返回 MCP 入口、访问 Token、机制一句话简介与配置，防预览爬虫误焚）
+- [x] 6.2 管理后台支持动态设置超时限制（默认总超时、最大总超时上限、最大空闲超时上限，SQLite 持久化），本地开启接口支持提交 `--timeout`/`-t`/`--ttl` 与 `--idle-timeout` 并严格拦截超限请求
+- [x] 6.3 修复本地终端分享后无法输入的问题：改为默认双向可交互输入（先打印四项分享凭据再进入 PTY，支持正常输入、`exit` 退出及 `Ctrl-]` 强制断开，保留 `--readonly` 可选）
+- [x] 6.4 本地重新编译 `ttymcp` 与 `ttymcp-hub`，并对 6.1~6.3 做定向验证
+- [x] 6.5 将 Agent 接入段落调整为生成一段发给 Code Agent 的提示词（引导 Agent 访问一次性短链接 `/once/<token>` 并按返回内容接入 MCP），优化 `/once/<token>` 兼容 Agent `WebFetch`/`curl` 一步读取即焚，重新编译并做定向验证
+- [x] 6.6 为终端输出的 Code Agent 提示词文本块增加前后独立空行并去除多余前导空格/引号，避免用户复制误选，重新编译双端二进制
+- [x] 7.1 兼容 `crates/client` 在 macOS/ARM64 上的 `libc::forkpty` 与 `ioctl` 签名差异，编写 `.github/workflows/release.yml` 多平台自动构建与 GitHub Release 发布工作流
+- [x] 7.2 接入 `github` 远端 (`git@github.com:yunfan/ttymcp.git`)，保持 `main` 默认跟踪 `cnb/main`，更新 `README.md` 下载与发版说明，完成定向验证并同步远程主线

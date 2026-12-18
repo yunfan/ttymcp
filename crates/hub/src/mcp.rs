@@ -1,9 +1,9 @@
 use crate::crypto::{random_base62, unix_now};
-use crate::state::{HubState, LiveSession, RpcCallError};
+use crate::state::{HubState, LiveSession, RpcCallError, html_escape, session_mcp_path};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use futures_core::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -28,9 +28,54 @@ impl Stream for ByteChannelStream {
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub struct SseMsgQuery {
+pub struct McpAuthQuery {
+    pub token: Option<String>,
+    pub access_token: Option<String>,
     #[serde(rename = "sessionId")]
     pub session_id: Option<String>,
+}
+
+fn extract_mcp_access_token<'a>(headers: &'a HeaderMap, query: &'a McpAuthQuery) -> Option<&'a str> {
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        && let Some(tok) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(tok);
+    }
+    if let Some(x) = headers
+        .get("x-access-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(x);
+    }
+    query
+        .token
+        .as_deref()
+        .or(query.access_token.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn mcp_unauthorized_json() -> Response {
+    let mut resp = json_response(
+        StatusCode::UNAUTHORIZED,
+        &jsonrpc_err(
+            Value::Null,
+            -32001,
+            "Unauthorized: missing or invalid MCP access token (pass Authorization: Bearer <access_token>)",
+        ),
+        None,
+    );
+    resp.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer realm=\"ttymcp\""),
+    );
+    resp
 }
 
 fn with_mcp_cors(mut resp: Response) -> Response {
@@ -46,7 +91,7 @@ fn with_mcp_cors(mut resp: Response) -> Response {
     h.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static(
-            "Content-Type, Accept, Authorization, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID",
+            "Content-Type, Accept, Authorization, X-Access-Token, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID",
         ),
     );
     h.insert(
@@ -56,56 +101,238 @@ fn with_mcp_cors(mut resp: Response) -> Response {
     resp
 }
 
+pub fn is_browser_html_nav(headers: &HeaderMap) -> bool {
+    let Some(accept) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    accept.contains("text/html")
+        && !accept.contains("text/event-stream")
+        && !accept.contains("application/json")
+}
+
 pub async fn mcp_options_handler() -> Response {
     with_mcp_cors(StatusCode::NO_CONTENT.into_response())
 }
 
-pub async fn mcp_delete_handler(
+pub async fn mcp_missing_id_handler(
     State(state): State<Arc<HubState>>,
-    Path(short_id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
-    match resolve_active_session(&state, &short_id) {
-        Ok(_) => with_mcp_cors(StatusCode::OK.into_response()),
-        Err(resp) => with_mcp_cors(resp),
+    if is_browser_html_nav(&headers) {
+        return crate::render_root_usage_html(&state, &headers);
     }
+    with_mcp_cors(json_response(
+        StatusCode::BAD_REQUEST,
+        &jsonrpc_err(
+            Value::Null,
+            -32600,
+            "Missing short_id in URL: expected /mcp/<short_id> or /mcp/<prefix>/<short_id>",
+        ),
+        None,
+    ))
 }
 
-/// Streamable HTTP `GET /mcp/{short_id}` — opens a keepalive SSE notification channel.
-pub async fn mcp_get_handler(
+// --- 1-segment unprefixed MCP routes: /mcp/{short_id} ---
+
+pub async fn mcp_delete_1_handler(
     State(state): State<Arc<HubState>>,
     Path(short_id): Path<String>,
+    Query(query): Query<McpAuthQuery>,
+    headers: HeaderMap,
 ) -> Response {
-    let session = match resolve_active_session(&state, &short_id) {
+    handle_mcp_delete(&state, None, &short_id, &headers, &query)
+}
+
+pub async fn mcp_get_1_handler(
+    State(state): State<Arc<HubState>>,
+    Path(short_id): Path<String>,
+    Query(query): Query<McpAuthQuery>,
+    headers: HeaderMap,
+) -> Response {
+    handle_mcp_get(&state, None, &short_id, &headers, &query)
+}
+
+pub async fn mcp_post_1_handler(
+    State(state): State<Arc<HubState>>,
+    Path(short_id): Path<String>,
+    Query(query): Query<McpAuthQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_mcp_post(&state, None, &short_id, &headers, &query, body).await
+}
+
+// --- 2-segment unified routes: /mcp/{seg1}/{seg2} ---
+// Dispatches unprefixed `/mcp/{short_id}/sse` & `/mcp/{short_id}/message`
+// as well as custom-prefixed Streamable HTTP `/mcp/{prefix}/{short_id}` without router conflicts.
+
+pub async fn mcp_get_2_handler(
+    State(state): State<Arc<HubState>>,
+    Path((seg1, seg2)): Path<(String, String)>,
+    Query(query): Query<McpAuthQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if seg2 == "sse" {
+        return handle_mcp_sse(&state, None, &seg1, &headers, &query);
+    }
+    if seg2 == "message" {
+        return with_mcp_cors(
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                "POST required for SSE message endpoint",
+            )
+                .into_response(),
+        );
+    }
+    handle_mcp_get(&state, Some(&seg1), &seg2, &headers, &query)
+}
+
+pub async fn mcp_post_2_handler(
+    State(state): State<Arc<HubState>>,
+    Path((seg1, seg2)): Path<(String, String)>,
+    Query(query): Query<McpAuthQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if seg2 == "message" {
+        return handle_mcp_sse_message(&state, None, &seg1, &headers, query, body).await;
+    }
+    if seg2 == "sse" {
+        return with_mcp_cors(
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                "GET required for SSE endpoint",
+            )
+                .into_response(),
+        );
+    }
+    handle_mcp_post(&state, Some(&seg1), &seg2, &headers, &query, body).await
+}
+
+pub async fn mcp_delete_2_handler(
+    State(state): State<Arc<HubState>>,
+    Path((seg1, seg2)): Path<(String, String)>,
+    Query(query): Query<McpAuthQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if seg2 == "sse" || seg2 == "message" {
+        return with_mcp_cors(StatusCode::METHOD_NOT_ALLOWED.into_response());
+    }
+    handle_mcp_delete(&state, Some(&seg1), &seg2, &headers, &query)
+}
+
+// --- 3-segment prefixed Legacy SSE routes: /mcp/{prefix}/{short_id}/sse & /message ---
+
+pub async fn mcp_prefixed_sse_handler(
+    State(state): State<Arc<HubState>>,
+    Path((prefix, short_id)): Path<(String, String)>,
+    Query(query): Query<McpAuthQuery>,
+    headers: HeaderMap,
+) -> Response {
+    handle_mcp_sse(&state, Some(&prefix), &short_id, &headers, &query)
+}
+
+pub async fn mcp_prefixed_message_handler(
+    State(state): State<Arc<HubState>>,
+    Path((prefix, short_id)): Path<(String, String)>,
+    Query(query): Query<McpAuthQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_mcp_sse_message(&state, Some(&prefix), &short_id, &headers, query, body).await
+}
+
+// --- Core MCP HTTP / SSE handlers ---
+
+fn handle_mcp_delete(
+    state: &HubState,
+    expected_prefix: Option<&str>,
+    short_id: &str,
+    headers: &HeaderMap,
+    query: &McpAuthQuery,
+) -> Response {
+    let session = match resolve_active_session(state, expected_prefix, short_id) {
         Ok(s) => s,
         Err(resp) => return with_mcp_cors(resp),
     };
+    if !session.verify_mcp_access_token(extract_mcp_access_token(headers, query)) {
+        return with_mcp_cors(mcp_unauthorized_json());
+    }
+    with_mcp_cors(StatusCode::OK.into_response())
+}
+
+fn handle_mcp_get(
+    state: &HubState,
+    expected_prefix: Option<&str>,
+    short_id: &str,
+    headers: &HeaderMap,
+    query: &McpAuthQuery,
+) -> Response {
+    if is_browser_html_nav(headers) {
+        return render_shortlink_browser_page(state, expected_prefix, short_id, headers, query);
+    }
+    let session = match resolve_active_session(state, expected_prefix, short_id) {
+        Ok(s) => s,
+        Err(resp) => return with_mcp_cors(resp),
+    };
+    if !session.verify_mcp_access_token(extract_mcp_access_token(headers, query)) {
+        return with_mcp_cors(mcp_unauthorized_json());
+    }
     with_mcp_cors(spawn_sse_response(session, None))
 }
 
-/// Legacy HTTP+SSE `GET /mcp/{short_id}/sse` — emits `event: endpoint` pointing to `/mcp/{short_id}/message`.
-pub async fn mcp_sse_handler(
-    State(state): State<Arc<HubState>>,
-    Path(short_id): Path<String>,
+fn handle_mcp_sse(
+    state: &HubState,
+    expected_prefix: Option<&str>,
+    short_id: &str,
+    headers: &HeaderMap,
+    query: &McpAuthQuery,
 ) -> Response {
-    let session = match resolve_active_session(&state, &short_id) {
+    let session = match resolve_active_session(state, expected_prefix, short_id) {
         Ok(s) => s,
         Err(resp) => return with_mcp_cors(resp),
     };
+    if !session.verify_mcp_access_token(extract_mcp_access_token(headers, query)) {
+        return with_mcp_cors(mcp_unauthorized_json());
+    }
     let sse_id = random_base62(20);
-    let endpoint_path = format!("/mcp/{short_id}/message?sessionId={sse_id}");
+    let subpath = state.public_subpath();
+    let mcp_path = session_mcp_path(expected_prefix, short_id);
+    let endpoint_path = format!("{subpath}{mcp_path}/message?sessionId={sse_id}");
     with_mcp_cors(spawn_sse_response(session, Some((sse_id, endpoint_path))))
 }
 
-/// Legacy HTTP+SSE `POST /mcp/{short_id}/message?sessionId=...`
-pub async fn mcp_sse_message_handler(
-    State(state): State<Arc<HubState>>,
-    Path(short_id): Path<String>,
-    Query(query): Query<SseMsgQuery>,
+async fn handle_mcp_sse_message(
+    state: &HubState,
+    expected_prefix: Option<&str>,
+    short_id: &str,
+    headers: &HeaderMap,
+    query: McpAuthQuery,
     body: Bytes,
 ) -> Response {
-    let session = match resolve_active_session(&state, &short_id) {
+    let session = match resolve_active_session(state, expected_prefix, short_id) {
         Ok(s) => s,
         Err(resp) => return with_mcp_cors(resp),
+    };
+
+    let provided_tok = extract_mcp_access_token(headers, &query);
+    if provided_tok.is_some() && !session.verify_mcp_access_token(provided_tok) {
+        return with_mcp_cors(mcp_unauthorized_json());
+    }
+
+    let sse_tx = query
+        .session_id
+        .as_deref()
+        .and_then(|sid| session.sse_clients.lock().unwrap().get(sid).cloned());
+
+    // Note: `sse_id` is a 20-char CSPRNG token created ONLY after `GET .../sse` passed `access_token` auth.
+    let Some(sse_tx) = sse_tx else {
+        if !session.verify_mcp_access_token(provided_tok) {
+            return with_mcp_cors(mcp_unauthorized_json());
+        }
+        return with_mcp_cors(
+            (StatusCode::BAD_REQUEST, "missing or expired SSE sessionId").into_response(),
+        );
     };
 
     let payload: Value = match serde_json::from_slice(&body) {
@@ -119,18 +346,7 @@ pub async fn mcp_sse_message_handler(
         }
     };
 
-    let sse_tx = query
-        .session_id
-        .as_deref()
-        .and_then(|sid| session.sse_clients.lock().unwrap().get(sid).cloned());
-
-    let Some(sse_tx) = sse_tx else {
-        return with_mcp_cors(
-            (StatusCode::BAD_REQUEST, "missing or expired SSE sessionId").into_response(),
-        );
-    };
-
-    if let Some((resp_val, _)) = process_jsonrpc_payload(&state, &session, payload).await {
+    if let Some((resp_val, _)) = process_jsonrpc_payload(state, &session, payload).await {
         let serialized = serde_json::to_string(&resp_val).unwrap_or_default();
         let _ = sse_tx.send(serialized).await;
     }
@@ -138,17 +354,21 @@ pub async fn mcp_sse_message_handler(
     with_mcp_cors(StatusCode::ACCEPTED.into_response())
 }
 
-/// Streamable HTTP `POST /mcp/{short_id}`
-pub async fn mcp_post_handler(
-    State(state): State<Arc<HubState>>,
-    Path(short_id): Path<String>,
-    _headers: HeaderMap,
+async fn handle_mcp_post(
+    state: &HubState,
+    expected_prefix: Option<&str>,
+    short_id: &str,
+    headers: &HeaderMap,
+    query: &McpAuthQuery,
     body: Bytes,
 ) -> Response {
-    let session = match resolve_active_session(&state, &short_id) {
+    let session = match resolve_active_session(state, expected_prefix, short_id) {
         Ok(s) => s,
         Err(resp) => return with_mcp_cors(resp),
     };
+    if !session.verify_mcp_access_token(extract_mcp_access_token(headers, query)) {
+        return with_mcp_cors(mcp_unauthorized_json());
+    }
 
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -161,7 +381,7 @@ pub async fn mcp_post_handler(
         }
     };
 
-    match process_jsonrpc_payload(&state, &session, payload).await {
+    match process_jsonrpc_payload(state, &session, payload).await {
         Some((resp_val, is_init)) => {
             let sid_header = if is_init {
                 Some(session.short_id.as_str())
@@ -270,9 +490,20 @@ fn spawn_sse_response(
     resp
 }
 
-fn resolve_active_session(state: &HubState, short_id: &str) -> Result<Arc<LiveSession>, Response> {
+fn resolve_active_session(
+    state: &HubState,
+    expected_prefix: Option<&str>,
+    short_id: &str,
+) -> Result<Arc<LiveSession>, Response> {
     let now = unix_now();
     if let Some(live) = state.get_live(short_id) {
+        if live.path_prefix.as_deref() != expected_prefix {
+            return Err(json_response(
+                StatusCode::NOT_FOUND,
+                &jsonrpc_err(Value::Null, -32004, "Unknown TTY short link"),
+                None,
+            ));
+        }
         if let Some(reason) = live.is_expired(now) {
             state.terminate_session(short_id, reason);
             return Err(json_response(
@@ -288,8 +519,10 @@ fn resolve_active_session(state: &HubState, short_id: &str) -> Result<Arc<LiveSe
         return Ok(live);
     }
 
-    // Check historical DB record to return an accurate 410 Gone vs 404 Not Found
-    if let Ok(Some(hist)) = state.db.get_session(short_id) {
+    // Check historical DB record (matching expected_prefix) to return an accurate 410 Gone vs 404 Not Found
+    if let Ok(Some(hist)) = state.db.get_session(short_id)
+        && hist.path_prefix.as_deref() == expected_prefix
+    {
         let reason = hist.end_reason.unwrap_or_else(|| "closed".into());
         return Err(json_response(
             StatusCode::GONE,
@@ -307,6 +540,128 @@ fn resolve_active_session(state: &HubState, short_id: &str) -> Result<Arc<LiveSe
         &jsonrpc_err(Value::Null, -32004, "Unknown TTY short link"),
         None,
     ))
+}
+
+fn render_shortlink_browser_page(
+    state: &HubState,
+    expected_prefix: Option<&str>,
+    short_id: &str,
+    headers: &HeaderMap,
+    query: &McpAuthQuery,
+) -> Response {
+    let (public_base, _) = state.resolve_urls(headers);
+    let mcp_path = session_mcp_path(expected_prefix, short_id);
+    let mcp_url = format!("{public_base}{mcp_path}");
+    let sse_url = format!("{mcp_url}/sse");
+    let home_url = format!("{public_base}/");
+    let admin_url = format!("{public_base}/admin");
+
+    let e_sse = html_escape(&sse_url);
+    let e_home = html_escape(&home_url);
+    let e_admin = html_escape(&admin_url);
+    let e_path = html_escape(&mcp_path);
+
+    let now = unix_now();
+    let (status_code, badge_html, detail_html) = if let Some(live) = state.get_live(short_id)
+        && live.path_prefix.as_deref() == expected_prefix
+    {
+        if let Some(reason) = live.is_expired(now) {
+            state.terminate_session(short_id, reason);
+            (
+                StatusCode::GONE,
+                "<span class=\"b b-err\">已过期</span>",
+                format!(
+                    "<p>该 MCP 临时短链已失效（原因：<code>{}</code>）。请在本地重新运行 <code>ttymcp</code> 生成新短链。</p>",
+                    html_escape(reason)
+                ),
+            )
+        } else if !live.verify_mcp_access_token(extract_mcp_access_token(headers, query)) {
+            (
+                StatusCode::UNAUTHORIZED,
+                "<span class=\"b b-warn\">受访问密码保护</span>",
+                "<p>此 MCP 临时端点已启用强制密码（Access Token）校验。<br>\
+                 请访问分享者提供的<strong>一次性链接</strong>（<code>/once/...</code>）获取接入凭据，或在 Code Agent 中配置请求头 <code>Authorization: Bearer &lt;访问Token&gt;</code>。</p>"
+                    .to_string(),
+            )
+        } else {
+            let ttl_rem = (live.expires_at - now).max(0);
+            let claude_cmd = format!(
+                "claude mcp add --transport http local-tty {mcp_url} --header \"Authorization: Bearer {}\"",
+                live.access_token
+            );
+            let json_cfg = format!(
+                "{{\n  \"mcpServers\": {{\n    \"local-tty\": {{\n      \"url\": \"{mcp_url}\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer {}\"\n      }}\n    }}\n  }}\n}}",
+                live.access_token
+            );
+            let e_claude = html_escape(&claude_cmd);
+            let e_json = html_escape(&json_cfg);
+            let e_host = html_escape(&format!("{}@{}", live.username, live.hostname));
+            (
+                StatusCode::OK,
+                "<span class=\"b b-ok\">在线（已验证）</span>",
+                format!(
+                    "<p>目标终端 <code>{e_host}</code> 剩余有效期约 <strong>{ttl_rem}s</strong>。<br>\
+                     此地址为标准 <strong>MCP Endpoint</strong>（供 Code Agent 接入，非网页终端），请复制以下配置填入 Agent：</p>\
+                     <h3>1. Claude Code 一键接入</h3>\
+                     <pre><code>{e_claude}</code><button onclick=\"cp(this)\" data-v=\"{e_claude}\">复制</button></pre>\
+                     <h3>2. Cursor / Windsurf / Codex (Streamable HTTP)</h3>\
+                     <pre><code>{e_json}</code><button onclick=\"cp(this)\" data-v=\"{e_json}\">复制</button></pre>\
+                     <p class=\"muted\">旧版仅支持 HTTP+SSE 的客户端请使用：<code>{e_sse}</code>（同样携带 Bearer Token）</p>"
+                ),
+            )
+        }
+    } else if let Ok(Some(hist)) = state.db.get_session(short_id)
+        && hist.path_prefix.as_deref() == expected_prefix
+    {
+        let reason = hist.end_reason.unwrap_or_else(|| "closed".into());
+        (
+            StatusCode::GONE,
+            "<span class=\"b b-err\">已失效</span>",
+            format!(
+                "<p>该 MCP 临时短链已关闭（原因：<code>{}</code>）。请在本地终端重新运行 <code>ttymcp</code> 获取新链接。</p>",
+                html_escape(&reason)
+            ),
+        )
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            "<span class=\"b b-err\">不存在</span>",
+            "<p>未找到该 MCP 临时短链，请检查链接是否完整（或查看首页完整用法说明）。</p>"
+                .to_string(),
+        )
+    };
+
+    let html = format!(
+        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>ttymcp 端点 — {e_path}</title>\
+         <style>\
+           body{{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:#0f172a;color:#f1f5f9;padding:32px 16px;line-height:1.6}}\
+           .card{{max-width:740px;margin:0 auto;background:#1e293b;border:1px solid #334155;border-radius:10px;padding:24px 28px}}\
+           h1{{margin:0 0 10px;font-size:18px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}}\
+           h3{{margin:16px 0 6px;font-size:14px;color:#38bdf8}}\
+           p{{margin:8px 0;font-size:14px;color:#cbd5e1}}\
+           .muted{{color:#94a3b8;font-size:12px}}\
+           code{{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#0b1120;padding:2px 6px;border-radius:4px;font-size:12px}}\
+           pre{{position:relative;background:#0b1120;border:1px solid #334155;border-radius:6px;padding:12px 64px 12px 14px;overflow-x:auto;margin:6px 0}}\
+           pre code{{background:none;padding:0}}\
+           pre button{{position:absolute;top:8px;right:8px;background:#0f766e;color:#fff;border:1px solid #14b8a6;border-radius:5px;padding:3px 9px;font-size:12px;cursor:pointer}}\
+           .b{{padding:2px 8px;border-radius:99px;font-size:12px;font-weight:600}}\
+           .b-ok{{background:rgba(34,197,94,.16);color:#4ade80}}\
+           .b-warn{{background:rgba(245,158,11,.16);color:#fbbf24}}\
+           .b-err{{background:rgba(239,68,68,.16);color:#f87171}}\
+           .nav{{margin-top:18px;padding-top:14px;border-top:1px solid #334155;display:flex;gap:12px;font-size:13px}}\
+           .nav a{{color:#38bdf8;text-decoration:none}}\
+         </style></head><body><div class=\"card\">\
+         <h1><code>{e_path}</code> {badge_html}</h1>\
+         {detail_html}\
+         <div class=\"nav\"><a href=\"{e_home}\">← 查看完整用法首页</a><a href=\"{e_admin}\">管理后台 (/admin)</a></div>\
+         </div>\
+         <script>function cp(b){{navigator.clipboard.writeText(b.getAttribute('data-v')).then(()=>{{const t=b.textContent;b.textContent='已复制';setTimeout(()=>b.textContent=t,1200)}})}}</script>\
+         </body></html>"
+    );
+
+    (status_code, Html(html)).into_response()
 }
 
 fn json_response(status: StatusCode, val: &Value, session_id: Option<&str>) -> Response {

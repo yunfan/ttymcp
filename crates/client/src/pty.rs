@@ -160,7 +160,7 @@ impl PtyEngine {
         let shared_key = CString::new("TTYMCP_SHARED").unwrap();
         let shared_val = CString::new("1").unwrap();
 
-        let ws = libc::winsize {
+        let mut ws = libc::winsize {
             ws_row: rows,
             ws_col: cols,
             ws_xpixel: 0,
@@ -170,12 +170,14 @@ impl PtyEngine {
         let mut master_fd: libc::c_int = -1;
         let argv: [*const libc::c_char; 2] = [arg0_c.as_ptr(), std::ptr::null()];
 
+        // Note: `forkpty` takes `*const termios` / `*const winsize` on Linux,
+        // and `*mut termios` / `*mut winsize` on macOS/BSD.
         let pid = unsafe {
             libc::forkpty(
                 &mut master_fd,
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &ws,
+                std::ptr::null_mut::<libc::termios>() as _,
+                (&mut ws as *mut libc::winsize) as _,
             )
         };
 
@@ -479,7 +481,7 @@ impl PtyEngine {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        let rc = unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) };
+        let rc = unsafe { libc::ioctl(fd, libc::TIOCSWINSZ as _, &ws) };
         if rc < 0 {
             return Err(format!("TIOCSWINSZ failed: {}", io::Error::last_os_error()));
         }
