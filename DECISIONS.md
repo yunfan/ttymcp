@@ -32,7 +32,7 @@
    - 推送远程主线后必须同步更新本地主线。
    - **双远端分工策略（CNB 日常高速开发 + GitHub 自动构建与 Release 分发）**：
      - **`cnb`** (`https://cnb.cool/geek42.info/ttymcp`)：作为本地 `main` 默认上游，用于日常高频同步（国内访问速度快）。
-     - **`github`** (`git@github.com:yunfan/ttymcp.git`)：作为公开版本发布目标仓库，直接利用 GitHub 对公开库完全免费的原生 Runner（`ubuntu-22.04`、`ubuntu-22.04-arm`、`macos-14`）在推送 `v*` 标签时原生构建多平台二进制包并发布到 GitHub Releases（不折腾复杂交叉编译，保持简洁与客户端 `~722 KB` 极致小体积）。
+     - **`github`** (`git@github.com:yunfan/ttymcp.git`)：作为公开版本发布目标仓库，直接利用 GitHub 对公开库完全免费的原生 Runner（`ubuntu-22.04`、`ubuntu-22.04-arm`、`macos-latest`）在推送 `v*` 标签时原生构建多平台二进制包并发布到 GitHub Releases（不折腾复杂交叉编译，保持简洁与客户端 `~722 KB` 极致小体积）。
 
 ## 二、技术偏好（Preferences）
 
