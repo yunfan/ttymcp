@@ -210,16 +210,36 @@ fn run_replay_cmd(args: &[String]) -> Result<(), String> {
     cmd_replay(&resolved, speed, max_idle, cat_only, show_markers)
 }
 
+fn detect_default_shell() -> String {
+    if let Ok(s) = std::env::var("SHELL")
+        && !s.trim().is_empty()
+    {
+        return s;
+    }
+    // Android Termux sets PREFIX=/data/data/com.termux/files/usr (no /bin/sh on unrooted Android)
+    if let Ok(prefix) = std::env::var("PREFIX") {
+        let p = prefix.trim_end_matches('/');
+        for cand in [format!("{p}/bin/bash"), format!("{p}/bin/sh")] {
+            if Path::new(&cand).is_file() {
+                return cand;
+            }
+        }
+    }
+    for cand in ["/bin/bash", "/bin/sh", "/system/bin/sh"] {
+        if Path::new(cand).is_file() {
+            return cand.to_string();
+        }
+    }
+    "/bin/sh".into()
+}
+
 fn parse_share_opts(args: &[String]) -> Result<ShareOpts, String> {
     let mut hub_url = std::env::var("TTYMCP_HUB").ok();
     let mut token = std::env::var("TTYMCP_TOKEN").ok();
     let mut ttl_sec = None;
     let mut idle_timeout_sec = None;
     let mut access_token = None;
-    let mut shell = std::env::var("SHELL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "/bin/sh".into());
+    let mut shell = detect_default_shell();
     let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut notes: Vec<String> = Vec::new();
     let mut resources: Vec<LocalResource> = Vec::new();

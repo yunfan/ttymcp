@@ -1,7 +1,6 @@
-use native_tls::TlsConnector;
 use std::io;
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tungstenite::http::Request;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
@@ -43,7 +42,6 @@ pub fn parse_ws_url(raw: &str) -> Result<ParsedWsUrl, String> {
 
     let default_port = if tls { 443u16 } else { 80u16 };
     let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
-        // IPv6 literal: [::1]:8787 or [::1]
         let end_b = after_bracket
             .find(']')
             .ok_or("unclosed '[' in IPv6 host")?;
@@ -102,18 +100,212 @@ pub fn parse_ws_url(raw: &str) -> Result<ParsedWsUrl, String> {
 
 pub type WsConn = WebSocket<MaybeTlsStream<TcpStream>>;
 
+/// Resolve `host:port` using OS `getaddrinfo` first, falling back to direct UDP DNS A-record
+/// queries so pure-static `musl` binaries work seamlessly on Android Termux (where `/etc/resolv.conf`
+/// is absent on unrooted devices).
+fn resolve_host_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    match (host, port).to_socket_addrs() {
+        Ok(iter) => {
+            let v: Vec<SocketAddr> = iter.collect();
+            if !v.is_empty() {
+                return Ok(v);
+            }
+        }
+        Err(os_err) => {
+            if let Some(fallback_addrs) = udp_dns_fallback_v4(host, port)
+                && !fallback_addrs.is_empty()
+            {
+                return Ok(fallback_addrs);
+            }
+            return Err(format!("DNS resolve '{host}:{port}': {os_err}"));
+        }
+    }
+    if let Some(fallback_addrs) = udp_dns_fallback_v4(host, port)
+        && !fallback_addrs.is_empty()
+    {
+        return Ok(fallback_addrs);
+    }
+    Err(format!("no addresses resolved for '{host}'"))
+}
+
+fn collect_fallback_nameservers() -> Vec<SocketAddr> {
+    let mut servers = Vec::new();
+    let mut conf_paths = Vec::new();
+    if let Ok(prefix) = std::env::var("PREFIX") {
+        conf_paths.push(format!("{}/etc/resolv.conf", prefix.trim_end_matches('/')));
+    }
+    conf_paths.push("/etc/resolv.conf".to_string());
+
+    for p in conf_paths {
+        if let Ok(txt) = std::fs::read_to_string(p) {
+            for line in txt.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("nameserver") {
+                    let ip_str = rest.split_whitespace().next().unwrap_or("");
+                    if let Ok(ip) = ip_str.parse::<IpAddr>()
+                        && !ip.is_loopback()
+                    {
+                        let sa = SocketAddr::new(ip, 53);
+                        if !servers.contains(&sa) {
+                            servers.push(sa);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Reliable domestic & global public DNS fallbacks for unrooted Android / Termux
+    for ip in [
+        Ipv4Addr::new(223, 5, 5, 5),
+        Ipv4Addr::new(119, 29, 29, 29),
+        Ipv4Addr::new(1, 1, 1, 1),
+        Ipv4Addr::new(8, 8, 8, 8),
+    ] {
+        let sa = SocketAddr::new(IpAddr::V4(ip), 53);
+        if !servers.contains(&sa) {
+            servers.push(sa);
+        }
+    }
+    servers
+}
+
+fn build_dns_a_query(domain: &str, txid: u16) -> Option<Vec<u8>> {
+    let trimmed = domain.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&txid.to_be_bytes());
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // Standard query, RD=1
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0); // Root label
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    Some(pkt)
+}
+
+fn skip_dns_name(buf: &[u8], mut pos: usize) -> Option<usize> {
+    let mut jumps = 0;
+    loop {
+        let b = *buf.get(pos)?;
+        if b == 0 {
+            return Some(pos + 1);
+        }
+        if (b & 0xC0) == 0xC0 {
+            let _ = buf.get(pos + 1)?;
+            return Some(pos + 2);
+        }
+        if (b & 0xC0) != 0 {
+            return None;
+        }
+        pos = pos.checked_add(1 + b as usize)?;
+        jumps += 1;
+        if jumps > 128 {
+            return None;
+        }
+    }
+}
+
+fn parse_dns_a_response(buf: &[u8], expected_txid: u16, port: u16) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    if buf.len() < 12 {
+        return out;
+    }
+    let txid = u16::from_be_bytes([buf[0], buf[1]]);
+    let flags = u16::from_be_bytes([buf[2], buf[3]]);
+    if txid != expected_txid || (flags & 0x8000) == 0 || (flags & 0x000F) != 0 {
+        return out;
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let mut pos = 12;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(buf, pos) else {
+            return out;
+        };
+        pos = next + 4;
+        if pos > buf.len() {
+            return out;
+        }
+    }
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(buf, pos) else {
+            break;
+        };
+        pos = next;
+        if pos + 10 > buf.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        let rclass = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]);
+        let rdlen = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > buf.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            let ip = Ipv4Addr::new(buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]);
+            out.push(SocketAddr::new(IpAddr::V4(ip), port));
+        }
+        pos += rdlen;
+    }
+    out
+}
+
+fn udp_dns_fallback_v4(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+    let txid = (SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0x5A3C) as u16)
+        ^ (std::process::id() as u16);
+    let query = build_dns_a_query(host, txid)?;
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(1800)));
+    let _ = sock.set_write_timeout(Some(Duration::from_millis(1800)));
+
+    let mut resp = [0u8; 1024];
+    for ns in collect_fallback_nameservers() {
+        if !ns.is_ipv4() {
+            continue;
+        }
+        if sock.send_to(&query, ns).is_err() {
+            continue;
+        }
+        if let Ok((n, _)) = sock.recv_from(&mut resp) {
+            let addrs = parse_dns_a_response(&resp[..n], txid, port);
+            if !addrs.is_empty() {
+                return Some(addrs);
+            }
+        }
+    }
+    None
+}
+
 pub fn connect_and_register(
     url: &ParsedWsUrl,
     client_token: Option<&str>,
     reg: &ClientMsg,
 ) -> Result<(WsConn, HubMsg), String> {
-    let addrs: Vec<_> = (url.host.as_str(), url.port)
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS resolve '{}:{}': {e}", url.host, url.port))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!("no addresses resolved for '{}'", url.host));
+    #[cfg(target_env = "musl")]
+    {
+        let _ = rustls::crypto::ring::default_provider().install_default();
     }
+
+    let addrs = resolve_host_addrs(&url.host, url.port)?;
 
     let mut last_err = None;
     let mut tcp_opt = None;
@@ -141,16 +333,6 @@ pub fn connect_and_register(
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(15)));
 
-    let stream = if url.tls {
-        let connector = TlsConnector::new().map_err(|e| format!("TLS init error: {e}"))?;
-        let tls_stream = connector
-            .connect(&url.host, tcp)
-            .map_err(|e| format!("TLS handshake with '{}' failed: {e}", url.host))?;
-        MaybeTlsStream::NativeTls(tls_stream)
-    } else {
-        MaybeTlsStream::Plain(tcp)
-    };
-
     let scheme = if url.tls { "wss" } else { "ws" };
     let full_uri = format!("{scheme}://{}{}", url.host_header, url.path_and_query);
     let key = tungstenite::handshake::client::generate_key();
@@ -170,7 +352,7 @@ pub fn connect_and_register(
         .body(())
         .map_err(|e| format!("build upgrade request: {e}"))?;
 
-    let (mut ws, _resp) = tungstenite::client(req, stream).map_err(|e| match e {
+    let (mut ws, _resp) = tungstenite::client_tls(req, tcp).map_err(|e| match e {
         tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp)) => {
             let status = resp.status();
             let detail = resp
@@ -233,7 +415,10 @@ pub fn connect_and_register(
 pub fn set_ws_read_timeout(ws: &WsConn, dur: Option<Duration>) {
     let tcp: &TcpStream = match ws.get_ref() {
         MaybeTlsStream::Plain(s) => s,
+        #[cfg(not(target_env = "musl"))]
         MaybeTlsStream::NativeTls(tls) => tls.get_ref(),
+        #[cfg(target_env = "musl")]
+        MaybeTlsStream::Rustls(tls) => tls.get_ref(),
         _ => return,
     };
     let _ = tcp.set_read_timeout(dur);
@@ -246,5 +431,33 @@ pub fn is_timeout_err(err: &tungstenite::Error) -> bool {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
         ),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_query_and_compressed_answer_parse() {
+        let q = build_dns_a_query("ttymcp.smart.43hub.com", 0x1234).unwrap();
+        assert_eq!(&q[..4], &[0x12, 0x34, 0x01, 0x00]);
+        // Build a synthetic response with 1 question + 1 CNAME + 1 A record (1.2.3.4)
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&0x1234u16.to_be_bytes());
+        resp.extend_from_slice(&0x8180u16.to_be_bytes());
+        resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        resp.extend_from_slice(&2u16.to_be_bytes()); // ANCOUNT=2
+        resp.extend_from_slice(&0u16.to_be_bytes());
+        resp.extend_from_slice(&0u16.to_be_bytes());
+        resp.extend_from_slice(&q[12..]); // Echo question
+        // Answer 1: CNAME (type 5) with pointer 0xC00C
+        resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0, 0, 0, 60, 0, 2, 0xC0, 0x0C]);
+        // Answer 2: A (type 1) -> 43.129.215.153
+        resp.extend_from_slice(&[
+            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 43, 129, 215, 153,
+        ]);
+        let addrs = parse_dns_a_response(&resp, 0x1234, 443);
+        assert_eq!(addrs, vec!["43.129.215.153:443".parse().unwrap()]);
     }
 }

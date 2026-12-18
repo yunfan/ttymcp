@@ -32,3 +32,5 @@
 - [x] 7.1 兼容 `crates/client` 在 macOS/ARM64 上的 `libc::forkpty` 与 `ioctl` 签名差异，编写 `.github/workflows/release.yml` 多平台自动构建与 GitHub Release 发布工作流
 - [x] 7.2 接入 `github` 远端 (`git@github.com:yunfan/ttymcp.git`)，保持 `main` 默认跟踪 `cnb/main`，更新 `README.md` 下载与发版说明，完成定向验证并同步远程主线
 - [x] 7.3 按用户决策采用公开库免费原生 Runner（`ubuntu-22.04` + `ubuntu-22.04-arm` + `macos-14`）精简 `release.yml`，重推 `v0.1.0` 并确认 GitHub Release 成功出包
+- [x] 7.4 为客户端增加 `musl` 纯静态编译支持（内置根证书、Android Termux 无 `/etc/resolv.conf` 时 UDP DNS 回退与 `$PREFIX` Shell 自动探测）
+- [x] 7.5 收敛 GitHub Release 产物矩阵（服务端仅 `linux-x86_64`；客户端 `linux-x86_64`、`linux-arm64`、`darwin-arm64`、`linux-arm64-static`）并补全网页 `Run workflow` 输入版本号直接紧急发版能力，重发 `v0.1.0` 验证

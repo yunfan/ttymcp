@@ -117,4 +117,4 @@
 2. **阶段 2**：实现 `crates/hub`（SQLite 存储层、Token/Session 生命周期管理、WS 路由与心跳、MCP Streamable HTTP + SSE 端点、内嵌 `/admin` 后台 + 核心接口定向验证）。
 3. **阶段 3**：实现 `crates/client`（`libc::forkpty` 终端管理、环形缓冲、WS 客户端、`.cast` 录制器、`records`/`replay` 回放器、进程组清理 + 编译体积检查）。
 4. **阶段 4**：端到端闭环定向联调与 `README.md` 编写。
-5. **阶段 5**：双远端发布流水线（`cnb` 日常主线 + `github` `git@github.com:yunfan/ttymcp.git` 基于 `.github/workflows/release.yml` 在 `v*` Tag 触发免费 Runner 构建 Linux `x86_64`/`arm64` 与 macOS `arm64`/`x86_64` Release 二进制压缩包及 `SHA256SUMS.txt`）。
+5. **阶段 5**：双远端发布流水线（`cnb` 日常主线 + `github` 支持 `v*` Tag 与网页 `Run workflow` 紧急发版；服务端仅构建 `linux-x86_64`，客户端构建 `linux-x86_64`、`linux-arm64`、`darwin-arm64` 及适配 Android Termux 的纯静态 `linux-arm64-static`）。

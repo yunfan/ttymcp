@@ -5,6 +5,15 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "紧急发版标签名（如 v0.1.1 或 v0.1.0-hotfix1）"
+        required: true
+        default: "v0.1.0"
+      prerelease:
+        description: "是否标记为预发布/紧急测试版 (Pre-release)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -13,17 +22,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-linux:
-    name: Build Linux (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-22.04
-          - arch: arm64
-            runner: ubuntu-22.04-arm
+  build-linux-x86_64:
+    name: Build Linux x86_64 (Client + Hub)
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
@@ -36,68 +37,113 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: linux-${{ matrix.arch }}
+          key: linux-x86_64
 
-      - name: Build release binaries
+      - name: Build client & hub (linux-x86_64)
         run: cargo build --release --locked
 
       - name: Package archives
         run: |
-          VER="${GITHUB_REF_NAME}"
+          VER="${{ inputs.tag || github.ref_name }}"
           mkdir -p dist stage-cli stage-hub
           cp target/release/ttymcp README.md stage-cli/
-          tar -C stage-cli -czf "dist/ttymcp-${VER}-linux-${{ matrix.arch }}.tar.gz" ttymcp README.md
+          tar -C stage-cli -czf "dist/ttymcp-${VER}-linux-x86_64.tar.gz" ttymcp README.md
 
           cp target/release/ttymcp-hub README.md stage-hub/
           cp -r deploy stage-hub/
-          tar -C stage-hub -czf "dist/ttymcp-hub-${VER}-linux-${{ matrix.arch }}.tar.gz" ttymcp-hub deploy README.md
+          tar -C stage-hub -czf "dist/ttymcp-hub-${VER}-linux-x86_64.tar.gz" ttymcp-hub deploy README.md
 
       - uses: actions/upload-artifact@v4
         with:
-          name: assets-linux-${{ matrix.arch }}
+          name: assets-linux-x86_64
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  build-macos:
-    name: Build macOS (arm64 & x86_64)
+  build-linux-arm64:
+    name: Build Linux arm64 & Static (Termux)
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev musl-tools binutils
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-arm64-client
+
+      - name: Build client (linux-arm64 gnu)
+        run: cargo build --release --locked -p ttymcp
+
+      - name: Build pure-static client (linux-arm64-static musl for Termux/Alpine)
+        env:
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --release --locked -p ttymcp --target aarch64-unknown-linux-musl
+          if readelf -l target/aarch64-unknown-linux-musl/release/ttymcp | grep -q INTERP; then
+            echo "ERROR: linux-arm64-static binary still has a dynamic PT_INTERP!" >&2
+            exit 1
+          fi
+
+      - name: Package archives
+        run: |
+          VER="${{ inputs.tag || github.ref_name }}"
+          mkdir -p dist stage-gnu stage-static
+          cp target/release/ttymcp README.md stage-gnu/
+          tar -C stage-gnu -czf "dist/ttymcp-${VER}-linux-arm64.tar.gz" ttymcp README.md
+
+          cp target/aarch64-unknown-linux-musl/release/ttymcp README.md stage-static/
+          tar -C stage-static -czf "dist/ttymcp-${VER}-linux-arm64-static.tar.gz" ttymcp README.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-linux-arm64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-macos-arm64:
+    name: Build macOS arm64 (Client)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: aarch64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: macos-universal
+          key: macos-arm64-client
 
-      - name: Build macOS client binaries
+      - name: Build client (darwin-arm64)
+        run: cargo build --release --locked -p ttymcp --target aarch64-apple-darwin
+
+      - name: Package archive
         run: |
-          cargo build --release --locked -p ttymcp --target aarch64-apple-darwin
-          cargo build --release --locked -p ttymcp --target x86_64-apple-darwin
-
-      - name: Package archives
-        run: |
-          VER="${GITHUB_REF_NAME}"
-          mkdir -p dist stage-arm stage-x64
-          cp target/aarch64-apple-darwin/release/ttymcp README.md stage-arm/
-          tar -C stage-arm -czf "dist/ttymcp-${VER}-darwin-arm64.tar.gz" ttymcp README.md
-
-          cp target/x86_64-apple-darwin/release/ttymcp README.md stage-x64/
-          tar -C stage-x64 -czf "dist/ttymcp-${VER}-darwin-x86_64.tar.gz" ttymcp README.md
+          VER="${{ inputs.tag || github.ref_name }}"
+          mkdir -p dist stage-mac
+          cp target/aarch64-apple-darwin/release/ttymcp README.md stage-mac/
+          tar -C stage-mac -czf "dist/ttymcp-${VER}-darwin-arm64.tar.gz" ttymcp README.md
 
       - uses: actions/upload-artifact@v4
         with:
-          name: assets-macos
+          name: assets-macos-arm64
           path: dist/*.tar.gz
           if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
     needs:
-      - build-linux
-      - build-macos
+      - build-linux-x86_64
+      - build-linux-arm64
+      - build-macos-arm64
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
@@ -111,9 +157,21 @@ jobs:
           sha256sum *.tar.gz | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Create or Update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          prerelease: ${{ inputs.prerelease || false }}
           files: release-assets/*
           generate_release_notes: true
+
+      - name: Prune obsolete assets on existing release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          for asset in $(gh release view "$TAG" --json assets -q '.assets[].name'); do
+            if [ ! -f "release-assets/$asset" ]; then
+              gh release delete-asset "$TAG" "$asset" --yes
+            fi
+          done

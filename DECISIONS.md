@@ -30,9 +30,12 @@
    - 任务计划文件（`PLAN.md`）、决策记录（`DECISIONS.md`）与进度清单（`todo.check`）存放在工作区目录并**纳入 Git 仓库跟踪**（用户显式决策：便于跨会话与后续版本持续跟踪）。
    - 反对盲目全面测试，仅对改动影响范围做**定向测试**（确需全面测试须先征得用户同意）。
    - 推送远程主线后必须同步更新本地主线。
-   - **双远端分工策略（CNB 日常高速开发 + GitHub 自动构建与 Release 分发）**：
+   - **双远端分工与精准产物矩阵（CNB 日常高速开发 + GitHub Release 精准发包）**：
      - **`cnb`** (`https://cnb.cool/geek42.info/ttymcp`)：作为本地 `main` 默认上游，用于日常高频同步（国内访问速度快）。
-     - **`github`** (`git@github.com:yunfan/ttymcp.git`)：作为公开版本发布目标仓库，直接利用 GitHub 对公开库完全免费的原生 Runner（`ubuntu-22.04`、`ubuntu-22.04-arm`、`macos-latest`）在推送 `v*` 标签时原生构建多平台二进制包并发布到 GitHub Releases（不折腾复杂交叉编译，保持简洁与客户端 `~722 KB` 极致小体积）。
+     - **`github`** (`git@github.com:yunfan/ttymcp.git`)：作为发布目标仓库，支持 **`v*` 标签自动发版** 与 **网页端 `Run workflow` 填入版本号一键紧急发版**（`workflow_dispatch` 同样直出 Release 下载包）。
+     - **产物范围严格收敛（不折腾多余架构）**：
+       - **服务端 `ttymcp-hub`**：**仅构建 `linux-x86_64`**。
+       - **本地客户端 `ttymcp`**：构建 **`linux-x86_64`**、**`linux-arm64`**、**`darwin-arm64`**（Apple Silicon），以及 **`linux-arm64-static` 纯静态包**（`aarch64-unknown-linux-musl` + 内置根证书 + 无 `/etc/resolv.conf` 时的 UDP DNS 回退 + `$PREFIX/bin/sh` Termux Shell 探测，确保 Android Termux / Alpine 等环境零依赖直接运行）。
 
 ## 二、技术偏好（Preferences）
 
